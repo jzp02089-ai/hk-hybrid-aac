@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <rect width="512" height="512" fill="#0f172a"/>
+  <path d="M128 148h256a28 28 0 0 1 28 28v132a28 28 0 0 1-28 28H252l-68 50v-50h-56a28 28 0 0 1-28-28V176a28 28 0 0 1 28-28z" fill="#facc15"/>
+  <text x="256" y="294" font-size="148" font-weight="700" text-anchor="middle" fill="#0f172a" font-family="'PingFang HK','Noto Sans HK','Microsoft JhengHei',sans-serif">粵</text>
+</svg>

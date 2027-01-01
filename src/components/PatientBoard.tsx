@@ -1,0 +1,298 @@
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactElement } from 'react';
+import { incrementTransitionWeight } from '../db/aacDb';
+import { applyTransitionTapInMemory, rankNextWords } from '../engine/habituation';
+import { speakZhHk } from '../services/tts';
+import {
+  SCENARIOS,
+  START_TOKEN,
+  type AppSettings,
+  type CandidateDisplayItem,
+  type ScenarioId,
+  type SlmRuntimeBadge,
+  type TransitionRecord,
+} from '../types/aac';
+import type { ISlmClient } from '../workers/slmClient';
+import { CandidateBar, type CandidateBarState } from './CandidateBar';
+import { TokenStrip } from './TokenStrip';
+import { WordGrid } from './WordGrid';
+
+const AUTO_EXPAND_DEBOUNCE_MS = 600;
+const MAX_CANDIDATES = 3;
+
+export interface PatientBoardProps {
+  transitions: TransitionRecord[];
+  settings: AppSettings;
+  badge: SlmRuntimeBadge;
+  slmClient: ISlmClient;
+  onTransitionsChange: (next: TransitionRecord[]) => void;
+  onScenarioChange: (scenario: ScenarioId) => void;
+  onOpenCaregiver: () => void;
+}
+
+const BADGE_TONE: Record<SlmRuntimeBadge['status'], string> = {
+  idle: 'border-slate-700 bg-slate-100 text-slate-900',
+  loading: 'border-amber-800 bg-amber-100 text-amber-950',
+  ready: 'border-emerald-800 bg-emerald-100 text-emerald-950',
+  generating: 'border-sky-800 bg-sky-100 text-sky-950',
+  error: 'border-rose-800 bg-rose-100 text-rose-950',
+  stub: 'border-slate-700 bg-slate-100 text-slate-900',
+};
+
+export function PatientBoard({
+  transitions,
+  settings,
+  badge,
+  slmClient,
+  onTransitionsChange,
+  onScenarioChange,
+  onOpenCaregiver,
+}: PatientBoardProps): ReactElement {
+  const [tokens, setTokens] = useState<string[]>([]);
+  const [candidates, setCandidates] = useState<CandidateDisplayItem[]>([]);
+  const [barState, setBarState] = useState<CandidateBarState>('idle');
+  const [barMessage, setBarMessage] = useState<string | undefined>(undefined);
+
+  const requestSeq = useRef(0);
+  const debounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const isModelLoaded =
+    badge.activePreset !== null && (badge.status === 'ready' || badge.status === 'generating');
+
+  const isModelLoadedRef = useRef(isModelLoaded);
+  const prevModelLoadedRef = useRef(isModelLoaded);
+  const tokensRef = useRef(tokens);
+  const candidatesRef = useRef(candidates);
+  const barStateRef = useRef(barState);
+  const tier2EnabledRef = useRef(settings.tier2Enabled);
+
+  useEffect(() => {
+    isModelLoadedRef.current = isModelLoaded;
+    tokensRef.current = tokens;
+    candidatesRef.current = candidates;
+    barStateRef.current = barState;
+    tier2EnabledRef.current = settings.tier2Enabled;
+  }, [isModelLoaded, tokens, candidates, barState, settings.tier2Enabled]);
+
+  const scenario = settings.activeScenario;
+  const prevWord = tokens.length > 0 ? tokens[tokens.length - 1] : START_TOKEN;
+
+  const clearDebounce = useCallback(() => {
+    if (debounceTimerRef.current !== null) {
+      globalThis.clearTimeout(debounceTimerRef.current);
+      debounceTimerRef.current = null;
+    }
+  }, []);
+
+  // Tier 1: purely synchronous ranking — no SLM, no IndexedDB access here.
+  const ranked = useMemo(
+    () => rankNextWords(transitions, prevWord, scenario),
+    [transitions, prevWord, scenario],
+  );
+
+  // Optional background auto-load when caregiver enables it.
+  useEffect(() => {
+    if (settings.tier2Enabled && settings.autoLoadSlm && badge.status === 'idle') {
+      void slmClient.load().catch(() => undefined);
+    }
+  }, [settings.tier2Enabled, settings.autoLoadSlm, badge.status, slmClient]);
+
+  const runExpand = useCallback(
+    async (targetTokens: readonly string[]) => {
+      if (targetTokens.length === 0 || !tier2EnabledRef.current) return;
+      clearDebounce();
+      const seq = ++requestSeq.current;
+      setBarState('loading');
+      setBarMessage(undefined);
+      try {
+        const result = await slmClient.expand({
+          preset: settings.slmPreset,
+          scenario,
+          tokens: targetTokens,
+          personalEntities: settings.personalEntities.map((e) => e.label),
+        });
+        if (seq !== requestSeq.current || result.source === 'aborted') return;
+        if (result.candidates.length === 0) {
+          setCandidates([]);
+          setBarState('empty');
+          setBarMessage('暫未有合適建議，請用「直接讀出原詞」');
+          return;
+        }
+        setCandidates(result.candidates);
+        setBarState('ready');
+      } catch {
+        if (seq !== requestSeq.current) return;
+        setCandidates([]);
+        setBarState('error');
+        setBarMessage('生成失敗，請用「直接讀出原詞」');
+      }
+    },
+    [clearDebounce, slmClient, settings.slmPreset, settings.personalEntities, scenario],
+  );
+
+  // Cache-first lookup + 600 ms debounced auto-expand on token/scenario/preset change.
+  // Intentionally excludes `badge.status` so `ready -> generating` never aborts itself.
+  useEffect(() => {
+    clearDebounce();
+    slmClient.abort();
+    const seq = ++requestSeq.current;
+    setCandidates([]);
+    setBarState('idle');
+    setBarMessage(undefined);
+
+    if (tokens.length === 0) return;
+
+    void slmClient
+      .lookupCache(scenario, tokens, settings.slmPreset)
+      .then((items) => {
+        if (seq !== requestSeq.current) return;
+        if (items.length > 0) {
+          setCandidates(items);
+          setBarState('ready');
+          return;
+        }
+        if (tokens.length >= 2 && settings.tier2Enabled && isModelLoadedRef.current) {
+          debounceTimerRef.current = globalThis.setTimeout(() => {
+            debounceTimerRef.current = null;
+            void runExpand(tokens);
+          }, AUTO_EXPAND_DEBOUNCE_MS);
+        }
+      })
+      .catch(() => undefined);
+
+    return () => {
+      clearDebounce();
+      slmClient.abort();
+    };
+  }, [tokens, scenario, settings.slmPreset, settings.tier2Enabled, slmClient, clearDebounce, runExpand]);
+
+  // If the model finishes loading while >= 2 tokens are already selected with no candidates, trigger debounce once.
+  useEffect(() => {
+    const becameLoaded = !prevModelLoadedRef.current && isModelLoaded;
+    prevModelLoadedRef.current = isModelLoaded;
+    if (!becameLoaded) return;
+    if (
+      tokensRef.current.length >= 2 &&
+      tier2EnabledRef.current &&
+      candidatesRef.current.length === 0 &&
+      barStateRef.current === 'idle'
+    ) {
+      clearDebounce();
+      const snapshot = [...tokensRef.current];
+      debounceTimerRef.current = globalThis.setTimeout(() => {
+        debounceTimerRef.current = null;
+        void runExpand(snapshot);
+      }, AUTO_EXPAND_DEBOUNCE_MS);
+    }
+  }, [isModelLoaded, clearDebounce, runExpand]);
+
+  const handleTapWord = useCallback(
+    (word: string) => {
+      const { nextTransitions, updatedRecord } = applyTransitionTapInMemory(
+        transitions,
+        scenario,
+        prevWord,
+        word,
+      );
+      setTokens((current) => [...current, word]);
+      onTransitionsChange(nextTransitions);
+      // Async persistence — never blocks the synchronous UI update above.
+      void incrementTransitionWeight(
+        updatedRecord.scenario,
+        updatedRecord.prevWord,
+        updatedRecord.nextWord,
+        updatedRecord.lastUsed,
+      ).catch((error: unknown) => console.error('儲存失敗', error));
+    },
+    [transitions, scenario, prevWord, onTransitionsChange],
+  );
+
+  const speak = useCallback(
+    (text: string) => {
+      speakZhHk(text, { rate: settings.ttsRate, voiceURI: settings.ttsVoiceURI });
+    },
+    [settings.ttsRate, settings.ttsVoiceURI],
+  );
+
+  const handleExpand = useCallback(() => {
+    if (tokens.length === 0) return;
+    void runExpand(tokens);
+  }, [tokens, runExpand]);
+
+  const handlePickCandidate = useCallback(
+    (item: CandidateDisplayItem) => {
+      setCandidates((current) => {
+        const promoted: CandidateDisplayItem = { text: item.text, source: 'accepted' };
+        return [promoted, ...current.filter((c) => c.text !== item.text)].slice(0, MAX_CANDIDATES);
+      });
+      void slmClient
+        .acceptCandidate(scenario, tokens, item.text, {
+          rate: settings.ttsRate,
+          voiceURI: settings.ttsVoiceURI,
+        })
+        .catch(() => undefined);
+    },
+    [slmClient, scenario, tokens, settings.ttsRate, settings.ttsVoiceURI],
+  );
+
+  return (
+    <div className="mx-auto flex min-h-screen w-full max-w-5xl flex-col gap-3 p-3">
+      <header className="flex flex-wrap items-stretch gap-2" aria-label="頂部工具列">
+        <nav aria-label="情境切換" className="flex flex-1 flex-wrap gap-2">
+          {SCENARIOS.map((s) => {
+            const active = s.id === scenario;
+            return (
+              <button
+                key={s.id}
+                type="button"
+                aria-pressed={active}
+                onClick={() => onScenarioChange(s.id)}
+                className={`min-h-[56px] min-w-[56px] flex-1 rounded-xl border-2 px-4 text-lg font-bold ${
+                  active
+                    ? 'border-slate-950 bg-slate-950 text-white'
+                    : 'border-slate-800 bg-white text-slate-950 hover:bg-slate-100'
+                }`}
+              >
+                <span aria-hidden="true">{s.emoji} </span>
+                {s.label}
+              </button>
+            );
+          })}
+        </nav>
+        <div
+          role="status"
+          aria-live="polite"
+          data-testid="slm-badge"
+          title={badge.fallbackReason ?? badge.label}
+          className={`flex min-h-[56px] min-w-[56px] items-center rounded-xl border-2 px-3 text-base font-semibold ${BADGE_TONE[badge.status]}`}
+        >
+          {badge.label}
+        </div>
+        <button
+          type="button"
+          onClick={onOpenCaregiver}
+          className="min-h-[56px] min-w-[56px] rounded-xl border-2 border-indigo-950 bg-indigo-900 px-4 text-lg font-bold text-white hover:bg-indigo-950"
+        >
+          照護者模式
+        </button>
+      </header>
+
+      <TokenStrip
+        tokens={tokens}
+        isExpanding={barState === 'loading'}
+        tier2Enabled={settings.tier2Enabled}
+        onRemoveToken={(index) => setTokens((cur) => cur.filter((_, i) => i !== index))}
+        onSpeakLiteral={() => speak(tokens.join(''))}
+        onExpand={() => void handleExpand()}
+        onClear={() => setTokens([])}
+      />
+
+      <CandidateBar
+        state={barState}
+        candidates={candidates}
+        message={barMessage}
+        onPick={handlePickCandidate}
+      />
+
+      <WordGrid words={ranked} onTapWord={handleTapWord} />
+    </div>
+  );
+}

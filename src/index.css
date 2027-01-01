@@ -1,0 +1,48 @@
+@import "tailwindcss";
+
+:root {
+  font-family: 'PingFang HK', 'Hiragino Sans CNS', 'Noto Sans HK', 'Microsoft JhengHei', sans-serif;
+  color: #0f172a;
+  background: #f8fafc;
+}
+
+html,
+body,
+#root {
+  min-height: 100%;
+}
+
+body {
+  margin: 0;
+  -webkit-tap-highlight-color: transparent;
+}
+
+button {
+  touch-action: manipulation;
+  cursor: pointer;
+}
+
+button:disabled {
+  cursor: not-allowed;
+  opacity: 0.55;
+}
+
+:focus-visible {
+  outline: 3px solid #0284c7;
+  outline-offset: 2px;
+}
+
+/* High-contrast theme (caregiver toggle) */
+.high-contrast {
+  background: #090d16;
+  color: #ffffff;
+}
+
+.high-contrast button,
+.high-contrast [role='group'] > div {
+  border-color: #facc15 !important;
+}
+
+.high-contrast :focus-visible {
+  outline-color: #facc15;
+}
