@@ -23,12 +23,124 @@ import {
   type SlmWorkerResponse,
 } from '../types/aac';
 
+declare const __ORT_GZIPPED_WASM_FILES__: readonly string[] | undefined;
+
+const GZIPPED_ORT_WASM_FILES: ReadonlySet<string> = new Set(
+  typeof __ORT_GZIPPED_WASM_FILES__ !== 'undefined' ? __ORT_GZIPPED_WASM_FILES__ : [],
+);
+
+const ORT_WASM_BASE_PATH =
+  typeof self !== 'undefined' &&
+  self.location?.origin &&
+  self.location.origin !== 'null'
+    ? `${self.location.origin}/ort/`
+    : '/ort/';
+
 // Immediate offline-safe ORT WASM setup (single-threaded avoids COOP/COEP crashes).
 env.allowLocalModels = false;
 env.useBrowserCache = true;
 if (env.backends.onnx?.wasm) {
-  env.backends.onnx.wasm.wasmPaths = '/ort/';
+  env.backends.onnx.wasm.wasmPaths = ORT_WASM_BASE_PATH;
   env.backends.onnx.wasm.numThreads = 1;
+}
+
+let ortWasmFetchInstalled = false;
+
+function resolveCanonicalOrtWasmName(pathname: string): string | null {
+  const ortMatch = /^\/ort\/(ort-wasm[^/]+\.wasm)$/.exec(pathname);
+  if (ortMatch?.[1]) {
+    return ortMatch[1];
+  }
+
+  const assetMatch = /^\/assets\/(ort-wasm[^/]+)\.wasm$/.exec(pathname);
+  if (assetMatch?.[1]) {
+    const rawBase = assetMatch[1];
+    if (GZIPPED_ORT_WASM_FILES.has(`${rawBase}.wasm`)) {
+      return `${rawBase}.wasm`;
+    }
+    const strippedBase = rawBase.replace(/-[A-Za-z0-9_-]{8}$/, '');
+    return `${strippedBase}.wasm`;
+  }
+
+  return null;
+}
+
+function installOrtWasmFetchInterceptor(): void {
+  if (ortWasmFetchInstalled || typeof globalThis.fetch !== 'function') {
+    return;
+  }
+  ortWasmFetchInstalled = true;
+
+  const nativeFetch = globalThis.fetch.bind(globalThis);
+  globalThis.fetch = (async (
+    input: Parameters<typeof fetch>[0],
+    init?: Parameters<typeof fetch>[1],
+  ): Promise<Response> => {
+    const rawUrl =
+      typeof input === 'string'
+        ? input
+        : input instanceof URL
+          ? input.href
+          : typeof input === 'object' && input !== null && 'url' in input && typeof input.url === 'string'
+            ? input.url
+            : null;
+
+    if (!rawUrl || typeof self === 'undefined' || !self.location?.origin) {
+      return nativeFetch(input, init);
+    }
+
+    let parsed: URL;
+    try {
+      parsed = self.location.href ? new URL(rawUrl, self.location.href) : new URL(rawUrl);
+    } catch {
+      return nativeFetch(input, init);
+    }
+
+    if (parsed.origin !== self.location.origin) {
+      return nativeFetch(input, init);
+    }
+
+    const canonicalName = resolveCanonicalOrtWasmName(parsed.pathname);
+    if (!canonicalName || !GZIPPED_ORT_WASM_FILES.has(canonicalName)) {
+      return nativeFetch(input, init);
+    }
+
+    const signal =
+      init?.signal ??
+      (typeof input === 'object' && input !== null && 'signal' in input
+        ? (input as { signal?: AbortSignal }).signal
+        : undefined);
+
+    const gzResponse = await nativeFetch(`${ORT_WASM_BASE_PATH}${canonicalName}.bin`, {
+      credentials: 'same-origin',
+      ...(signal ? { signal } : {}),
+    });
+
+    if (!gzResponse.ok) {
+      return gzResponse;
+    }
+
+    if (gzResponse.body && typeof DecompressionStream !== 'undefined') {
+      const decompressedBody = (
+        gzResponse.body as unknown as { pipeThrough(transform: unknown): BodyInit }
+      ).pipeThrough(new DecompressionStream('gzip'));
+      const wasmBuffer = await new Response(decompressedBody).arrayBuffer();
+      return new Response(wasmBuffer, {
+        status: 200,
+        statusText: 'OK',
+        headers: {
+          'Content-Type': 'application/wasm',
+          'Content-Length': String(wasmBuffer.byteLength),
+        },
+      });
+    }
+
+    return gzResponse;
+  }) as typeof fetch;
+}
+
+if (GZIPPED_ORT_WASM_FILES.size > 0) {
+  installOrtWasmFetchInterceptor();
 }
 
 // ---------------------------------------------------------------------------
