@@ -31,7 +31,7 @@ import {
 } from '../types/aac';
 
 export const DEFAULT_DB_NAME = 'hk-hybrid-aac';
-export const DB_VERSION = 1;
+export const DB_VERSION = 2;
 export const MAX_CACHED_CANDIDATES = 3;
 
 interface AacDbSchema extends DBSchema {
@@ -64,16 +64,27 @@ let dbPromise: Promise<AacDatabase> | null = null;
 export function openAacDb(dbName: string = DEFAULT_DB_NAME): Promise<AacDatabase> {
   if (!dbPromise) {
     dbPromise = openDB<AacDbSchema>(dbName, DB_VERSION, {
-      upgrade(db) {
-        const transitions = db.createObjectStore('transitions', { keyPath: 'id' });
-        transitions.createIndex('by-scenario', 'scenario');
-        transitions.createIndex('by-scenario-prev', ['scenario', 'prevWord']);
+      upgrade(db, oldVersion, _newVersion, transaction) {
+        if (oldVersion < 1) {
+          const transitions = db.createObjectStore('transitions', { keyPath: 'id' });
+          transitions.createIndex('by-scenario', 'scenario');
+          transitions.createIndex('by-scenario-prev', ['scenario', 'prevWord']);
 
-        const cache = db.createObjectStore('sentenceCache', { keyPath: 'key' });
-        cache.createIndex('by-scope', 'scope');
-        cache.createIndex('by-updatedAt', 'updatedAt');
+          const cache = db.createObjectStore('sentenceCache', { keyPath: 'key' });
+          cache.createIndex('by-scope', 'scope');
+          cache.createIndex('by-updatedAt', 'updatedAt');
 
-        db.createObjectStore('settings', { keyPath: 'id' });
+          db.createObjectStore('settings', { keyPath: 'id' });
+        } else if (oldVersion < 2) {
+          // One-time upgrade so browsers created before auto-load became default opt in once.
+          const settingsStore = transaction.objectStore('settings');
+          void settingsStore.get(DEFAULT_APP_SETTINGS.id).then((existing) => {
+            if (existing && !existing.autoLoadSlm) {
+              return settingsStore.put({ ...existing, autoLoadSlm: true });
+            }
+            return undefined;
+          });
+        }
       },
     });
   }

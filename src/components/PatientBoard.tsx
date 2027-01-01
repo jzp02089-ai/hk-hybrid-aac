@@ -88,9 +88,16 @@ export function PatientBoard({
     [transitions, prevWord, scenario],
   );
 
-  // Optional background auto-load when caregiver enables it.
+  const autoLoadedRef = useRef(false);
+
+  // Background auto-load on startup when enabled (runs once per mount or re-enable).
   useEffect(() => {
-    if (settings.tier2Enabled && settings.autoLoadSlm && badge.status === 'idle') {
+    if (!settings.autoLoadSlm) {
+      autoLoadedRef.current = false;
+      return;
+    }
+    if (settings.tier2Enabled && badge.status === 'idle' && !autoLoadedRef.current) {
+      autoLoadedRef.current = true;
       void slmClient.load().catch(() => undefined);
     }
   }, [settings.tier2Enabled, settings.autoLoadSlm, badge.status, slmClient]);

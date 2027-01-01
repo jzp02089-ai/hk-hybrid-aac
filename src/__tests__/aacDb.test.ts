@@ -69,8 +69,8 @@ describe('seeding & settings', () => {
     expect(snapshot.transitions.length).toBe(before);
   });
 
-  it('defaults to slmPreset "balanced" and persists setting patches', async () => {
-    expect((await getSettings()).slmPreset).toBe('balanced');
+  it('defaults to slmPreset "balanced" with autoLoadSlm enabled and persists setting patches', async () => {
+    expect(await getSettings()).toMatchObject({ slmPreset: 'balanced', autoLoadSlm: true });
     await saveSettings({ slmPreset: 'quality', tier2Enabled: false });
     const s = await getSettings();
     expect(s).toMatchObject({ slmPreset: 'quality', tier2Enabled: false, caregiverPin: '1234' });

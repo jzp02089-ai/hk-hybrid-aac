@@ -156,7 +156,7 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
   id: 'app-settings',
   activeScenario: 'hospital',
   slmPreset: 'balanced',
-  autoLoadSlm: false,
+  autoLoadSlm: true,
   tier2Enabled: true,
   caregiverPin: '1234',
   personalEntities: [],

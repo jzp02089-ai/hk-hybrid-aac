@@ -606,7 +606,7 @@ export function CaregiverModal({
 
                   <section aria-label="AI 同顯示開關" className="flex flex-col gap-2">
                     <ToggleRow
-                      label="自動載入本機 AI"
+                      label="自動載入本機 AI（預設開啟）"
                       value={settings.autoLoadSlm}
                       onChange={(v) => void onSaveSettings({ autoLoadSlm: v })}
                     />
