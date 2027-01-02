@@ -15,6 +15,7 @@ import {
   getPresetPromptProfile,
   type SlmChatMessage,
 } from '../engine/slmPrompts';
+export { AAC_PATIENT_ROLE_PROMPT, AAC_FEW_SHOT_MESSAGES } from '../engine/slmPrompts';
 import { sanitizeSlmCandidates } from '../engine/zhHkGuard';
 import {
   SLM_PRESETS,

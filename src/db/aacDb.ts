@@ -33,7 +33,7 @@ import {
 } from '../types/aac';
 
 export const DEFAULT_DB_NAME = 'hk-hybrid-aac';
-export const DB_VERSION = 3;
+export const DB_VERSION = 4;
 export const MAX_CACHED_CANDIDATES = 3;
 
 interface AacDbSchema extends DBSchema {
@@ -88,8 +88,8 @@ export function openAacDb(dbName: string = DEFAULT_DB_NAME): Promise<AacDatabase
               return undefined;
             });
           }
-          if (oldVersion < 3) {
-            // Invalidate pre-sharpening auto-cached sentences while keeping accepted favorites.
+          if (oldVersion < 4) {
+            // Invalidate pre-patient-role auto-cached sentences while keeping accepted favorites.
             const cacheStore = transaction.objectStore('sentenceCache');
             void cacheStore
               .index('by-scope')

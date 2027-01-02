@@ -36,59 +36,47 @@ export interface SlmPresetPromptProfile {
   decoding: SlmDecodingConfig;
 }
 
-const SHOT_HOSPITAL: readonly SlmChatMessage[] = [
-  { role: 'user', content: '場景：醫院病房｜詞彙：唔該、姑娘、飲水' },
-  {
-    role: 'assistant',
-    content: [
-      '唔該姑娘，我想飲水。',
-      '唔該姑娘，可以幫我斟杯暖水嗎？',
-      '姑娘唔該晒，我好口渴，想飲少少暖水呀。',
-    ].join('\n'),
-  },
-];
+export const AAC_PATIENT_ROLE_PROMPT = [
+  '你代表一位有表達性語言障礙嘅患者，用香港第一身口語（「我」）代佢清晰表達意思。',
+  '患者透過本 AAC 輔助溝通工具點選詞彙，因此輸入可能係簡短、零碎、倒裝或漏字嘅關鍵詞。',
+  '你嘅任務係還原患者原本想講嘅說話，直接輸出啱好 3 句完整、自然、流暢、有禮貌且尊重患者嘅香港口語粵語句子。',
+  '嚴格規則：',
+  '1. 必須以第一身（「我」）直接向對話對象（姑娘、醫生、家人、店員等）講說話，唔好以 AI 助手身分回應，亦唔好回答詞彙入面嘅問題。',
+  '2. 唔好模仿語言障礙，唔好輸出斷續、口吃或殘缺嘅句子。',
+  '3. 除非輸入詞彙明確提到病情或溝通困難，否則唔好自動加插「我有失語症」或「我唔識講嘢」等字句。',
+  '4. 忠於輸入詞彙原意，唔好捏造未提及嘅症狀、溫度、物件或要求。',
+  '5. 只使用香港繁體中文及自然粵語口語，避免簡體字；每句約 4 至 18 字，每行一句，唔好加編號、引號、解說或思考過程。',
+].join('\n');
 
-const SHOT_HOME: readonly SlmChatMessage[] = [
-  { role: 'user', content: '場景：屋企日常｜詞彙：好、熱、開冷氣' },
+export const AAC_FEW_SHOT_MESSAGES: readonly SlmChatMessage[] = [
+  // Shot 1: Polite hospital request (avoids inventing temperature like 暖/凍)
+  { role: 'user' as const, content: '場景：醫院病房｜詞彙：唔該、姑娘、飲水' },
   {
-    role: 'assistant',
+    role: 'assistant' as const,
     content: [
-      '好熱呀，想開冷氣。',
-      '唔該幫我開少少冷氣好嗎？',
-      '呢度有啲熱，麻煩開著冷氣涼少少呀。',
-    ].join('\n'),
-  },
-];
-
-const SHOT_DINING: readonly SlmChatMessage[] = [
-  { role: 'user', content: '場景：食飯飲茶｜詞彙：我、想、飲奶茶、走冰' },
-  {
-    role: 'assistant',
-    content: [
-      '我想飲奶茶，走冰唔該。',
-      '唔該幫我叫杯凍奶茶走冰呀。',
-      '麻煩俾杯奶茶我，要走冰唔該晒。',
-    ].join('\n'),
-  },
-];
-
-const COMPACT_FEW_SHOT: readonly SlmChatMessage[] = [
-  { role: 'user', content: '場景：醫院病房｜詞彙：唔該、姑娘、飲水' },
-  {
-    role: 'assistant',
-    content: [
-      '唔該姑娘，我口渴想飲杯暖水。',
+      '唔該姑娘，我想飲杯水。',
       '唔該姑娘，可以幫我斟杯水嗎？',
       '姑娘唔該，我想飲少少水呀。',
     ].join('\n'),
   },
-  { role: 'user', content: '場景：食飯飲茶｜詞彙：我、想、飲奶茶、走冰' },
+  // Shot 2: Dining request
+  { role: 'user' as const, content: '場景：食飯飲茶｜詞彙：我、想、飲奶茶、走冰' },
   {
-    role: 'assistant',
+    role: 'assistant' as const,
     content: [
-      '我想要一杯凍奶茶走冰，唔該。',
+      '我想要一杯奶茶走冰，唔該。',
       '唔該幫我叫杯奶茶走冰呀。',
       '我想飲杯奶茶，要走冰唔該晒。',
+    ].join('\n'),
+  },
+  // Shot 3: Out-of-order / fragmented keywords (common in expressive aphasia)
+  { role: 'user' as const, content: '場景：屋企日常｜詞彙：痛、頭、暈、想、瞓' },
+  {
+    role: 'assistant' as const,
+    content: [
+      '我個頭好痛又有啲暈，我想瞓陣先。',
+      '我依家頭痛頭暈，想抖一抖瞓覺。',
+      '我覺得個頭好痛好暈，想瞓陣呀。',
     ].join('\n'),
   },
 ];
@@ -96,17 +84,9 @@ const COMPACT_FEW_SHOT: readonly SlmChatMessage[] = [
 export const SLM_PRESET_PROMPT_PROFILES: Record<SlmPresetId, SlmPresetPromptProfile> = {
   lightweight: {
     preset: 'lightweight',
-    profileSummary: '精簡口語・低隨機度（適合 0.6B／WASM，減少離題同書面語）',
-    defaultSystemPrompt: [
-      '你係香港廣東話輔助溝通（AAC）造句助手。',
-      '根據「場景」同「詞彙」，直接寫 3 句簡短香港廣東話口語句子。',
-      '嚴格規則：',
-      '1. 每行 1 句，只輸出 3 行，每句 6 至 14 字。',
-      '2. 必須保留用戶揀嘅詞彙意思，唔好自己加無關情節。',
-      '3. 只用香港繁體字同自然口語（唔該、想、喺、啲、嘅、呀、嗎），唔好用書面語（的、沒有、請問可以給我）。',
-      '4. 嚴禁簡體字、編號、引號、括號或任何解釋。',
-    ].join('\n'),
-    fewShot: COMPACT_FEW_SHOT,
+    profileSummary: '第一身患者口語・3組示例含倒裝重組・低隨機度（適合 0.6B／WASM）',
+    defaultSystemPrompt: AAC_PATIENT_ROLE_PROMPT,
+    fewShot: AAC_FEW_SHOT_MESSAGES,
     decoding: {
       max_new_tokens: 72,
       do_sample: true,
@@ -117,21 +97,9 @@ export const SLM_PRESET_PROMPT_PROFILES: Record<SlmPresetId, SlmPresetPromptProf
   },
   balanced: {
     preset: 'balanced',
-    profileSummary: '三種實用句式・三場景示例（適合 0.8B，兼顧準確同多樣性）',
-    defaultSystemPrompt: [
-      '你係香港醫院同日常生活嘅廣東話輔助溝通（AAC）句子擴展助手。',
-      '根據「場景」同用戶揀嘅「詞彙」，寫啱啱好 3 句自然、有禮貌嘅香港廣東話口語句子，方便即時朗讀溝通。',
-      '三句變化要求：',
-      '- 第 1 句：最直接簡短（約 6 至 12 字）。',
-      '- 第 2 句：禮貌客氣嘅請求或表達（約 8 至 16 字）。',
-      '- 第 3 句：加少少自然廣東話語氣或細節（約 10 至 18 字）。',
-      '嚴格規則：',
-      '1. 每行一句，總共只輸出 3 行；3 句意思要貼近原詞，唔好離題或虛構病徵。',
-      '2. 必須使用香港繁體中文同地道口語（例如：唔該、想、喺、啲、嘅、呀、嗎、晒、呢度），避免生硬書面語。',
-      '3. 嚴禁使用任何簡體字。',
-      '4. 唔好加編號、項目符號、引號、標題或任何解釋。',
-    ].join('\n'),
-    fewShot: [...SHOT_HOSPITAL, ...SHOT_HOME, ...SHOT_DINING],
+    profileSummary: '第一身患者口語・3組示例含倒裝重組・均衡準確（適合 0.8B）',
+    defaultSystemPrompt: AAC_PATIENT_ROLE_PROMPT,
+    fewShot: AAC_FEW_SHOT_MESSAGES,
     decoding: {
       max_new_tokens: 96,
       do_sample: true,
@@ -142,20 +110,9 @@ export const SLM_PRESET_PROMPT_PROFILES: Record<SlmPresetId, SlmPresetPromptProf
   },
   quality: {
     preset: 'quality',
-    profileSummary: '地道港式口語・三段語氣分層（適合 1.7B WebGPU，自然融入個人名稱）',
-    defaultSystemPrompt: [
-      '你係專為香港使用者而設嘅廣東話輔助溝通（AAC）語言助手，幫未能直接講嘢嘅人士將幾個關鍵詞擴展成自然、有禮、易聽懂嘅香港廣東話口語句子。',
-      '根據「場景」、「詞彙」同個人常用名稱（如有），提供啱啱好 3 個唔同語氣但同樣貼題嘅朗讀選項：',
-      '- 第 1 句：簡潔直接，最快講出重點（約 6 至 12 字）。',
-      '- 第 2 句：溫和有禮，適合對醫護或店員講（約 8 至 18 字）。',
-      '- 第 3 句：親切自然，可按場景微調語氣或自然融入相關個人名稱（約 10 至 22 字）。',
-      '嚴格規則：',
-      '1. 每行一句，總共只輸出 3 行；忠實保留用戶詞彙原意，切勿加入未提及嘅痛楚或醫療指示。',
-      '2. 必須使用道地香港廣東話口語同香港繁體用詞（例如：姑娘、暖水、冷氣、走冰、少甜、唔舒服、幫手、唔該晒），禁止書面語腔調。',
-      '3. 嚴禁使用任何簡體字。',
-      '4. 唔好輸出編號、項目符號、引號、標籤或任何補充說明。',
-    ].join('\n'),
-    fewShot: [...SHOT_HOSPITAL, ...SHOT_HOME, ...SHOT_DINING],
+    profileSummary: '第一身患者口語・3組示例含倒裝重組・自然流暢（適合 1.7B WebGPU）',
+    defaultSystemPrompt: AAC_PATIENT_ROLE_PROMPT,
+    fewShot: AAC_FEW_SHOT_MESSAGES,
     decoding: {
       max_new_tokens: 112,
       do_sample: true,
