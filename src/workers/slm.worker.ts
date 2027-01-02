@@ -10,11 +10,14 @@ import {
   InterruptableStoppingCriteria,
   env,
 } from '@huggingface/transformers';
+import {
+  buildSlmMessages,
+  getPresetPromptProfile,
+  type SlmChatMessage,
+} from '../engine/slmPrompts';
 import { sanitizeSlmCandidates } from '../engine/zhHkGuard';
 import {
-  SCENARIOS,
   SLM_PRESETS,
-  type ScenarioId,
   type SlmExecutionBackend,
   type SlmLifecycleStatus,
   type SlmPresetId,
@@ -175,11 +178,6 @@ interface ProgressInfo {
   progress?: number;
 }
 
-interface ChatMessage {
-  role: 'system' | 'user' | 'assistant';
-  content: string;
-}
-
 interface SliceableTensor {
   dims: number[];
   slice(...args: Array<number | null | [number | null, number | null]>): unknown;
@@ -192,7 +190,7 @@ interface TokenizerInputs {
 
 interface TokenizerLike {
   apply_chat_template(
-    conversation: ChatMessage[],
+    conversation: SlmChatMessage[],
     options: {
       add_generation_prompt: boolean;
       tokenize: false;
@@ -247,66 +245,6 @@ let pendingLifecycleCount = 0;
 
 function post(message: SlmWorkerResponse): void {
   workerScope.postMessage(message);
-}
-
-// ---------------------------------------------------------------------------
-// Prompts (2-shot Hong Kong Cantonese)
-// ---------------------------------------------------------------------------
-
-const BASE_SYSTEM_PROMPT = [
-  '你係香港醫院同日常生活嘅粵語輔助溝通（AAC）句子擴展助手。',
-  '請將用戶揀嘅詞彙同場景，改寫成啱啱好 3 句簡短、自然、有禮貌嘅香港廣東話口語句子。',
-  '規則：',
-  '1. 每行一句，總共只輸出 3 行。',
-  '2. 必須使用香港繁體中文同自然廣東話口語（例如：唔該、想、喺、啲、嘅、呀、嗎、晒）。',
-  '3. 嚴禁使用任何簡體字。',
-  '4. 唔好加編號、項目符號、引號、解釋或者多餘文字。',
-].join('\n');
-
-const FEW_SHOT_MESSAGES: readonly ChatMessage[] = [
-  { role: 'user', content: '場景：醫院病房｜詞彙：唔該、姑娘、飲水' },
-  {
-    role: 'assistant',
-    content: [
-      '唔該姑娘，我口渴想飲杯暖水。',
-      '唔該姑娘，可以幫我斟杯水嗎？',
-      '姑娘唔該，我想飲少少水呀。',
-    ].join('\n'),
-  },
-  { role: 'user', content: '場景：食飯飲茶｜詞彙：我、想、飲奶茶、走冰' },
-  {
-    role: 'assistant',
-    content: [
-      '我想要一杯凍奶茶走冰，唔該。',
-      '唔該幫我叫杯奶茶走冰呀。',
-      '我想飲杯奶茶，要走冰唔該晒。',
-    ].join('\n'),
-  },
-];
-
-function getScenarioLabel(scenario: ScenarioId): string {
-  return SCENARIOS.find((s) => s.id === scenario)?.label ?? '日常溝通';
-}
-
-function buildMessages(
-  scenario: ScenarioId,
-  tokens: readonly string[],
-  personalEntities?: readonly string[],
-): ChatMessage[] {
-  const entities = (personalEntities ?? []).map((e) => e.trim()).filter(Boolean);
-  const systemContent =
-    entities.length > 0
-      ? `${BASE_SYSTEM_PROMPT}\n個人常用名稱（有需要時自然用）：${entities.join('、')}`
-      : BASE_SYSTEM_PROMPT;
-
-  return [
-    { role: 'system', content: systemContent },
-    ...FEW_SHOT_MESSAGES,
-    {
-      role: 'user',
-      content: `場景：${getScenarioLabel(scenario)}｜詞彙：${tokens.join('、')}`,
-    },
-  ];
 }
 
 // ---------------------------------------------------------------------------
@@ -676,10 +614,18 @@ async function ensurePresetLoaded(preset: SlmPresetId, requestId: string): Promi
 
 async function runGenerateOnce(
   request: GenerateRequest,
+  activePreset: SlmPresetId,
   tokenizer: TokenizerLike,
   model: CausalLmLike,
 ): Promise<string[]> {
-  const messages = buildMessages(request.scenario, request.tokens, request.personalEntities);
+  const profile = getPresetPromptProfile(activePreset);
+  const messages = buildSlmMessages({
+    preset: activePreset,
+    scenario: request.scenario,
+    tokens: request.tokens,
+    personalEntities: request.personalEntities,
+    customSystemPrompt: request.systemPrompt,
+  });
   const prompt = tokenizer.apply_chat_template(messages, {
     add_generation_prompt: true,
     tokenize: false,
@@ -692,11 +638,7 @@ async function runGenerateOnce(
   stoppingCriteria.reset();
   const rawOutput = await model.generate({
     ...inputs,
-    max_new_tokens: 96,
-    do_sample: true,
-    temperature: 0.7,
-    top_p: 0.8,
-    repetition_penalty: 1.1,
+    ...profile.decoding,
     stopping_criteria: [stoppingCriteria],
   });
 
@@ -745,7 +687,7 @@ async function executeGeneration(request: GenerateRequest): Promise<void> {
 
     let candidates: string[];
     try {
-      candidates = await runGenerateOnce(request, loadedTokenizer, loadedModel);
+      candidates = await runGenerateOnce(request, attempt.preset, loadedTokenizer, loadedModel);
       if (isInterrupted) {
         post({ type: 'aborted', requestId: request.requestId });
         return;
@@ -780,7 +722,7 @@ async function executeGeneration(request: GenerateRequest): Promise<void> {
         badge: buildBadge('generating', request.preset, attempt),
       });
 
-      candidates = await runGenerateOnce(request, loadedTokenizer, loadedModel);
+      candidates = await runGenerateOnce(request, attempt.preset, loadedTokenizer, loadedModel);
       if (isInterrupted) {
         post({ type: 'aborted', requestId: request.requestId });
         return;

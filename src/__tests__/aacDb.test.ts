@@ -261,5 +261,34 @@ describe('vocabulary export / import', () => {
       expect((await importVocabularyJson(json, 'replace')).ok).toBe(false);
       expect((await importVocabularyJson(json, 'merge')).ok).toBe(true);
     });
+
+    it('rejects Simplified Chinese and invalid preset keys in settings.presetPrompts', async () => {
+      const simplifiedPrompt = vocabJson({
+        settings: { presetPrompts: { balanced: '请用简体字回答' } } as never,
+      });
+      expect((await importVocabularyJson(simplifiedPrompt, 'merge')).ok).toBe(false);
+
+      const unknownPreset = vocabJson({
+        settings: { presetPrompts: { ultra: '有效繁體提示詞' } } as never,
+      });
+      expect((await importVocabularyJson(unknownPreset, 'merge')).ok).toBe(false);
+    });
+  });
+});
+
+describe('presetPrompts persistence and backup round-trip', () => {
+  it('persists and exports/imports custom per-preset prompts', async () => {
+    await saveSettings({ presetPrompts: { balanced: '只寫三句自然香港廣東話口語。' } });
+    expect((await getSettings()).presetPrompts).toEqual({
+      balanced: '只寫三句自然香港廣東話口語。',
+    });
+
+    const exported = await exportVocabularyJson();
+    await saveSettings({ presetPrompts: {} });
+    const imported = await importVocabularyJson(exported, 'merge');
+    expect(imported.ok).toBe(true);
+    expect((await getSettings()).presetPrompts).toEqual({
+      balanced: '只寫三句自然香港廣東話口語。',
+    });
   });
 });

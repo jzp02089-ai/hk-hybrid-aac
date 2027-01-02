@@ -508,4 +508,27 @@ describe('slmClient single-flight cancellation & stale dropping', () => {
     expect(seenStatuses).toEqual(['loading', 'loading', 'ready', 'idle']);
     unsubscribe();
   });
+
+  it('forwards trimmed systemPrompt overrides to the worker on cache miss', async () => {
+    const { client, workers } = setup('balanced');
+    const pending = client.expand({
+      scenario: 'hospital',
+      tokens: ['唔該', '幫手'],
+      systemPrompt: '  請用簡短地道香港廣東話。  ',
+    });
+    await flushMicrotasks();
+
+    const genReq = workers[0].sent.find((m) => m.type === 'generate');
+    expect(genReq).toBeDefined();
+    if (!genReq || genReq.type !== 'generate') throw new Error('expected generate');
+    expect(genReq.systemPrompt).toBe('請用簡短地道香港廣東話。');
+
+    workers[0].emitMessage({
+      type: 'result',
+      requestId: genReq.requestId,
+      candidates: ['唔該幫手呀。'],
+      badge: makeReadyBadge('balanced'),
+    });
+    expect((await pending).source).toBe('slm');
+  });
 });

@@ -58,6 +58,7 @@ export function PatientBoard({
     badge.activePreset !== null && (badge.status === 'ready' || badge.status === 'generating');
 
   const isModelLoadedRef = useRef(isModelLoaded);
+  const activePresetRef = useRef(badge.activePreset);
   const prevModelLoadedRef = useRef(isModelLoaded);
   const tokensRef = useRef(tokens);
   const candidatesRef = useRef(candidates);
@@ -66,11 +67,12 @@ export function PatientBoard({
 
   useEffect(() => {
     isModelLoadedRef.current = isModelLoaded;
+    activePresetRef.current = badge.activePreset;
     tokensRef.current = tokens;
     candidatesRef.current = candidates;
     barStateRef.current = barState;
     tier2EnabledRef.current = settings.tier2Enabled;
-  }, [isModelLoaded, tokens, candidates, barState, settings.tier2Enabled]);
+  }, [isModelLoaded, badge.activePreset, tokens, candidates, barState, settings.tier2Enabled]);
 
   const scenario = settings.activeScenario;
   const prevWord = tokens.length > 0 ? tokens[tokens.length - 1] : START_TOKEN;
@@ -109,12 +111,18 @@ export function PatientBoard({
       const seq = ++requestSeq.current;
       setBarState('loading');
       setBarMessage(undefined);
+      const activePreset = activePresetRef.current ?? settings.slmPreset;
+      const customPrompt =
+        settings.presetPrompts[activePreset]?.trim() ||
+        settings.presetPrompts[settings.slmPreset]?.trim() ||
+        undefined;
       try {
         const result = await slmClient.expand({
           preset: settings.slmPreset,
           scenario,
           tokens: targetTokens,
           personalEntities: settings.personalEntities.map((e) => e.label),
+          ...(customPrompt ? { systemPrompt: customPrompt } : {}),
         });
         if (seq !== requestSeq.current || result.source === 'aborted') return;
         if (result.candidates.length === 0) {
@@ -132,7 +140,14 @@ export function PatientBoard({
         setBarMessage('生成失敗，請用「直接讀出原詞」');
       }
     },
-    [clearDebounce, slmClient, settings.slmPreset, settings.personalEntities, scenario],
+    [
+      clearDebounce,
+      slmClient,
+      settings.slmPreset,
+      settings.personalEntities,
+      settings.presetPrompts,
+      scenario,
+    ],
   );
 
   // Cache-first lookup + 600 ms debounced auto-expand on token/scenario/preset change.

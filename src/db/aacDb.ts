@@ -9,6 +9,7 @@
  *  - settings      single `AppSettings` row
  */
 import { openDB, type DBSchema, type IDBPDatabase } from 'idb';
+import { MAX_CUSTOM_PROMPT_LENGTH } from '../engine/slmPrompts';
 import { containsSimplifiedChinese } from '../engine/zhHkGuard';
 import { createSeedTransitions, makeTransitionId } from '../data/seedVocabulary';
 import {
@@ -20,6 +21,7 @@ import {
   type AppSettings,
   type CandidateDisplayItem,
   type PersonalEntity,
+  type PresetPromptOverrides,
   type ScenarioId,
   type SentenceCacheRecord,
   type SentenceCacheScope,
@@ -31,7 +33,7 @@ import {
 } from '../types/aac';
 
 export const DEFAULT_DB_NAME = 'hk-hybrid-aac';
-export const DB_VERSION = 2;
+export const DB_VERSION = 3;
 export const MAX_CACHED_CANDIDATES = 3;
 
 interface AacDbSchema extends DBSchema {
@@ -75,15 +77,25 @@ export function openAacDb(dbName: string = DEFAULT_DB_NAME): Promise<AacDatabase
           cache.createIndex('by-updatedAt', 'updatedAt');
 
           db.createObjectStore('settings', { keyPath: 'id' });
-        } else if (oldVersion < 2) {
-          // One-time upgrade so browsers created before auto-load became default opt in once.
-          const settingsStore = transaction.objectStore('settings');
-          void settingsStore.get(DEFAULT_APP_SETTINGS.id).then((existing) => {
-            if (existing && !existing.autoLoadSlm) {
-              return settingsStore.put({ ...existing, autoLoadSlm: true });
-            }
-            return undefined;
-          });
+        } else {
+          if (oldVersion < 2) {
+            // One-time upgrade so browsers created before auto-load became default opt in once.
+            const settingsStore = transaction.objectStore('settings');
+            void settingsStore.get(DEFAULT_APP_SETTINGS.id).then((existing) => {
+              if (existing && !existing.autoLoadSlm) {
+                return settingsStore.put({ ...existing, autoLoadSlm: true });
+              }
+              return undefined;
+            });
+          }
+          if (oldVersion < 3) {
+            // Invalidate pre-sharpening auto-cached sentences while keeping accepted favorites.
+            const cacheStore = transaction.objectStore('sentenceCache');
+            void cacheStore
+              .index('by-scope')
+              .getAllKeys('auto')
+              .then((keys) => Promise.all(keys.map((k) => cacheStore.delete(k))));
+          }
         }
       },
     });
@@ -301,14 +313,25 @@ export async function clearSentenceCache(scope: 'auto' | 'all'): Promise<void> {
 
 export async function getSettings(): Promise<AppSettings> {
   const stored = await (await openAacDb()).get('settings', DEFAULT_APP_SETTINGS.id);
-  return { ...DEFAULT_APP_SETTINGS, ...(stored ?? {}), id: 'app-settings' };
+  return {
+    ...DEFAULT_APP_SETTINGS,
+    ...(stored ?? {}),
+    presetPrompts: { ...(stored?.presetPrompts ?? {}) },
+    id: 'app-settings',
+  };
 }
 
 export async function saveSettings(patch: Partial<Omit<AppSettings, 'id'>>): Promise<AppSettings> {
   const db = await openAacDb();
   const tx = db.transaction('settings', 'readwrite');
   const stored = await tx.store.get(DEFAULT_APP_SETTINGS.id);
-  const next: AppSettings = { ...DEFAULT_APP_SETTINGS, ...(stored ?? {}), ...patch, id: 'app-settings' };
+  const next: AppSettings = {
+    ...DEFAULT_APP_SETTINGS,
+    ...(stored ?? {}),
+    ...patch,
+    presetPrompts: { ...(patch.presetPrompts ?? stored?.presetPrompts ?? {}) },
+    id: 'app-settings',
+  };
   await tx.store.put(next);
   await tx.done;
   return next;
@@ -494,6 +517,36 @@ function validateVocabulary(
           addError('settings.ttsVoiceURI 必須係字串或 null。');
         } else {
           patch.ttsVoiceURI = s.ttsVoiceURI;
+        }
+      }
+      if (s.presetPrompts !== undefined) {
+        if (!isRecord(s.presetPrompts)) {
+          addError('settings.presetPrompts 必須係物件。');
+        } else {
+          const validatedPrompts: PresetPromptOverrides = {};
+          for (const [presetKey, promptVal] of Object.entries(s.presetPrompts)) {
+            if (!isSlmPresetId(presetKey)) {
+              addError(`settings.presetPrompts.${presetKey} 係無效嘅模型預設。`);
+              continue;
+            }
+            if (typeof promptVal !== 'string' || promptVal.trim() === '') {
+              addError(`settings.presetPrompts.${presetKey} 必須係非空字串。`);
+              continue;
+            }
+            const trimmed = promptVal.trim();
+            if (trimmed.length > MAX_CUSTOM_PROMPT_LENGTH) {
+              addError(
+                `settings.presetPrompts.${presetKey} 唔可以超過 ${MAX_CUSTOM_PROMPT_LENGTH} 字。`,
+              );
+              continue;
+            }
+            if (containsSimplifiedChinese(trimmed)) {
+              addError(`settings.presetPrompts.${presetKey} 含有簡體字，請使用香港繁體中文。`);
+              continue;
+            }
+            validatedPrompts[presetKey] = trimmed;
+          }
+          patch.presetPrompts = validatedPrompts;
         }
       }
 

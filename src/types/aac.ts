@@ -139,6 +139,8 @@ export interface PersonalEntity {
   category: string;
 }
 
+export type PresetPromptOverrides = Partial<Record<SlmPresetId, string>>;
+
 export interface AppSettings {
   id: 'app-settings';
   activeScenario: ScenarioId;
@@ -147,6 +149,7 @@ export interface AppSettings {
   tier2Enabled: boolean;
   caregiverPin: string;
   personalEntities: PersonalEntity[];
+  presetPrompts: PresetPromptOverrides;
   ttsRate: number;
   ttsVoiceURI: string | null;
   highContrast: boolean;
@@ -160,6 +163,7 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
   tier2Enabled: true,
   caregiverPin: '1234',
   personalEntities: [],
+  presetPrompts: {},
   ttsRate: 0.95,
   ttsVoiceURI: null,
   highContrast: false,
@@ -221,6 +225,7 @@ export type SlmWorkerRequest =
       scenario: ScenarioId;
       tokens: string[];
       personalEntities?: string[];
+      systemPrompt?: string;
     }
   | { type: 'abort'; requestId: string }
   | { type: 'dispose'; requestId: string };

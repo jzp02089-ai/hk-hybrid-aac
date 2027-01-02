@@ -37,6 +37,7 @@ export interface SlmGenerateRequest {
   scenario: ScenarioId;
   tokens: readonly string[];
   personalEntities?: readonly string[];
+  systemPrompt?: string;
 }
 
 export interface SlmExpandResult {
@@ -509,6 +510,7 @@ export function createSlmClient(
     const targetWorker = ensureWorker();
     const requestId = nextId('gen');
     const entities = request.personalEntities ? [...request.personalEntities] : undefined;
+    const trimmedPrompt = request.systemPrompt?.trim() || undefined;
 
     return new Promise<SlmExpandResult>((resolve, reject) => {
       if (mySeq !== latestGenSeq) {
@@ -531,6 +533,7 @@ export function createSlmClient(
         scenario: request.scenario,
         tokens: tokensCopy,
         ...(entities ? { personalEntities: entities } : {}),
+        ...(trimmedPrompt ? { systemPrompt: trimmedPrompt } : {}),
       });
     });
   };

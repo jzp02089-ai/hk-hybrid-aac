@@ -1,6 +1,12 @@
-import { useMemo, useState, type ReactElement } from 'react';
+import { useEffect, useMemo, useState, type ReactElement } from 'react';
 import { makeTransitionId } from '../data/seedVocabulary';
 import { exportVocabularyJson } from '../db/aacDb';
+import {
+  DEFAULT_PRESET_PROMPTS,
+  MAX_CUSTOM_PROMPT_LENGTH,
+  getPresetPromptProfile,
+  resolvePresetSystemPrompt,
+} from '../engine/slmPrompts';
 import { containsSimplifiedChinese } from '../engine/zhHkGuard';
 import {
   SCENARIOS,
@@ -100,9 +106,16 @@ export function CaregiverModal({
   const [statusMessage, setStatusMessage] = useState('');
   const [errorMessage, setErrorMessage] = useState('');
 
-  // Tab 1: AI & cache confirmation
+  // Tab 1: AI, prompt editor & cache confirmation
+  const [promptDraft, setPromptDraft] = useState(() =>
+    resolvePresetSystemPrompt(settings.slmPreset, settings.presetPrompts),
+  );
   const [pendingCacheClear, setPendingCacheClear] = useState<'auto' | 'all' | null>(null);
   const [isSwitchingModel, setIsSwitchingModel] = useState(false);
+
+  useEffect(() => {
+    setPromptDraft(resolvePresetSystemPrompt(settings.slmPreset, settings.presetPrompts));
+  }, [settings.slmPreset, settings.presetPrompts]);
 
   // Tab 2: Vocabulary editor & personal entities
   const [vocabScenario, setVocabScenario] = useState<ScenarioId>(settings.activeScenario);
@@ -162,6 +175,59 @@ export function CaregiverModal({
       );
     } finally {
       setIsSwitchingModel(false);
+    }
+  };
+
+  const activeProfile = getPresetPromptProfile(settings.slmPreset);
+  const currentSavedPrompt = resolvePresetSystemPrompt(settings.slmPreset, settings.presetPrompts);
+  const isCustomPrompt = Boolean(settings.presetPrompts[settings.slmPreset]?.trim());
+  const isPromptDirty = promptDraft.trim() !== currentSavedPrompt.trim();
+
+  const handleSavePresetPrompt = async () => {
+    clearFeedback();
+    const trimmed = promptDraft.trim();
+    if (!trimmed) {
+      setErrorMessage('提示詞唔可以留空。');
+      return;
+    }
+    if (trimmed.length > MAX_CUSTOM_PROMPT_LENGTH) {
+      setErrorMessage(`提示詞唔可以超過 ${MAX_CUSTOM_PROMPT_LENGTH} 字。`);
+      return;
+    }
+    if (containsSimplifiedChinese(trimmed)) {
+      setErrorMessage('提示詞唔可以含有簡體字，請使用香港繁體中文。');
+      return;
+    }
+    const nextPrompts = { ...settings.presetPrompts };
+    if (trimmed === DEFAULT_PRESET_PROMPTS[settings.slmPreset]) {
+      delete nextPrompts[settings.slmPreset];
+    } else {
+      nextPrompts[settings.slmPreset] = trimmed;
+    }
+    try {
+      await onSaveSettings({ presetPrompts: nextPrompts });
+      await onClearCache('auto');
+      setStatusMessage(
+        `已儲存「${PRESET_CARDS[settings.slmPreset].title}」提示詞並清除舊嘅自動造句快取。`,
+      );
+    } catch {
+      setErrorMessage('儲存提示詞失敗，請稍後再試。');
+    }
+  };
+
+  const handleResetPresetPrompt = async () => {
+    clearFeedback();
+    const nextPrompts = { ...settings.presetPrompts };
+    delete nextPrompts[settings.slmPreset];
+    try {
+      await onSaveSettings({ presetPrompts: nextPrompts });
+      await onClearCache('auto');
+      setPromptDraft(DEFAULT_PRESET_PROMPTS[settings.slmPreset]);
+      setStatusMessage(
+        `已重設「${PRESET_CARDS[settings.slmPreset].title}」為系統預設提示詞。`,
+      );
+    } catch {
+      setErrorMessage('重設提示詞失敗，請稍後再試。');
     }
   };
 
@@ -539,6 +605,67 @@ export function CaregiverModal({
                           </button>
                         );
                       })}
+                    </div>
+                  </section>
+
+                  <section
+                    aria-label="預設 AI 提示詞"
+                    className="flex flex-col gap-3 rounded-2xl border-2 border-slate-800 bg-white p-4"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <h3 className="text-xl font-extrabold">預設 AI 提示詞（優化回覆質素）</h3>
+                      <span
+                        className={`rounded-full border-2 px-3 py-1 text-sm font-bold ${
+                          isCustomPrompt
+                            ? 'border-amber-800 bg-amber-100 text-amber-950'
+                            : 'border-slate-700 bg-slate-100 text-slate-900'
+                        }`}
+                      >
+                        {isCustomPrompt ? '已自訂' : '系統預設'}
+                      </span>
+                    </div>
+
+                    <p className="text-base font-bold text-slate-900">
+                      目前預設：{PRESET_CARDS[settings.slmPreset].title}
+                    </p>
+                    <p className="text-sm font-medium text-slate-800">
+                      {activeProfile.profileSummary}（T={activeProfile.decoding.temperature} · 最多{' '}
+                      {activeProfile.decoding.max_new_tokens} tokens）
+                    </p>
+
+                    <textarea
+                      aria-label="目前預設嘅 AI 系統提示詞"
+                      rows={6}
+                      maxLength={MAX_CUSTOM_PROMPT_LENGTH}
+                      value={promptDraft}
+                      onChange={(e) => setPromptDraft(e.target.value)}
+                      className="w-full rounded-xl border-2 border-slate-900 bg-slate-50 p-3 text-base font-medium leading-relaxed text-slate-950 focus:border-sky-800 focus:bg-white focus:outline-none"
+                    />
+
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-sm font-bold text-slate-700">
+                      <span>儲存後會自動清除舊嘅 AI 自動造句快取（保留常用句）。</span>
+                      <span>
+                        {promptDraft.trim().length} / {MAX_CUSTOM_PROMPT_LENGTH}
+                      </span>
+                    </div>
+
+                    <div className="flex flex-wrap gap-2">
+                      <button
+                        type="button"
+                        disabled={!isPromptDirty}
+                        onClick={() => void handleSavePresetPrompt()}
+                        className={`${BTN_PRIMARY} flex-1 disabled:cursor-not-allowed disabled:opacity-50`}
+                      >
+                        儲存提示詞
+                      </button>
+                      <button
+                        type="button"
+                        disabled={!isCustomPrompt && !isPromptDirty}
+                        onClick={() => void handleResetPresetPrompt()}
+                        className={`${BTN} flex-1 disabled:cursor-not-allowed disabled:opacity-50`}
+                      >
+                        重設為預設提示詞
+                      </button>
                     </div>
                   </section>
 
