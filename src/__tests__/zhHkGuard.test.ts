@@ -8,6 +8,7 @@ import {
   findSimplifiedChars,
   normalizeToHkTraditional,
   sanitizeSlmCandidates,
+  sanitizeWordChips,
   stripThinkAndFormatting,
 } from '../engine/zhHkGuard';
 
@@ -166,6 +167,51 @@ describe('sanitizeSlmCandidates', () => {
   it('returns [] for empty or reasoning-only output', () => {
     expect(sanitizeSlmCandidates('')).toEqual([]);
     expect(sanitizeSlmCandidates('<think>仲諗緊')).toEqual([]);
+  });
+});
+
+describe('sanitizeWordChips', () => {
+  it('accepts 1 to 5 code-point words and rejects 6+ character entries', () => {
+    const raw = ['水', '痛', '凍', '唔舒服', '五個字短語', '超過五個字啦'].join('\n');
+    expect(sanitizeWordChips(raw, [], [])).toEqual(['水', '痛', '凍', '唔舒服', '五個字短語']);
+  });
+
+  it('rejects multi-clause or full-sentence fragments containing sentence punctuation', () => {
+    const raw = ['我想飲水。', '幫我開燈！', '好唔好？', '冷氣；', '止痛藥'].join('\n');
+    expect(sanitizeWordChips(raw, [], [])).toEqual(['止痛藥']);
+  });
+
+  it('strips closed and unclosed <think> blocks and stray closing tags', () => {
+    expect(sanitizeWordChips('<think>\n考慮中\n</think>\n醫生\n冷氣', [], [])).toEqual(['醫生', '冷氣']);
+    expect(sanitizeWordChips('電話\n<think>仲諗緊未完', [], [])).toEqual(['電話']);
+    expect(sanitizeWordChips('隱藏思考</think>眼鏡\n張被', [], [])).toEqual(['眼鏡', '張被']);
+  });
+
+  it('strips markdown code-fence markers while preserving inner words', () => {
+    const raw = '```text\n醫生\n冷氣\n張被\n```';
+    expect(sanitizeWordChips(raw, [], [])).toEqual(['醫生', '冷氣', '張被']);
+  });
+
+  it('splits comma, dunghao, pipe, and slash separators and cleans bullets/quotes', () => {
+    const raw = '1. 「醫生」，開燈、冷氣｜張被 / 『廁所』';
+    expect(sanitizeWordChips(raw, [], [])).toEqual(['醫生', '開燈', '冷氣', '張被', '廁所']);
+  });
+
+  it('deduplicates against selectedTokens, excludeWords, and prior chips (after normalization)', () => {
+    const raw = '饮水\n水\n醫生\n医生\n冷氣\n止痛药\n止痛藥\n開燈';
+    expect(sanitizeWordChips(raw, ['飲水'], ['水', '醫生'])).toEqual(['冷氣', '止痛藥', '開燈']);
+  });
+
+  it('normalizes mapped Simplified words and rejects residual unmapped Simplified or pure ASCII/digits', () => {
+    const raw = '药\n妈妈\nOK\n123\n护士\n冷氣';
+    expect(sanitizeWordChips(raw, [], [])).toEqual(['藥', '姑娘', '冷氣']);
+  });
+
+  it('caps output at maxChips (default 8)', () => {
+    const raw = ['醫生', '開燈', '冷氣', '張被', '廁所', '止痛藥', '眼鏡', '電話', '飲品', '枕頭'].join('\n');
+    expect(sanitizeWordChips(raw, [], [])).toHaveLength(8);
+    expect(sanitizeWordChips(raw, [], [], 6)).toHaveLength(6);
+    expect(sanitizeWordChips(raw, [], [], 0)).toEqual([]);
   });
 });
 

@@ -120,8 +120,8 @@ export type SentenceCacheScope = 'accepted' | 'auto';
 
 export interface SentenceCacheRecord {
   /**
-   * accepted::${scenario}::${tokens.join('|')}               (preset-agnostic)
-   * auto::${slmPreset}::${scenario}::${tokens.join('|')}     (preset-scoped)
+   * accepted::${scenario}::${tokens.join('|')}                     (preset-agnostic)
+   * auto::words::v1::${slmPreset}::${scenario}::${tokens.join('|')} (preset-scoped)
    */
   key: string;
   scope: SentenceCacheScope;
@@ -224,6 +224,7 @@ export type SlmWorkerRequest =
       preset: SlmPresetId;
       scenario: ScenarioId;
       tokens: string[];
+      excludeWords: string[];
       personalEntities?: string[];
       systemPrompt?: string;
     }

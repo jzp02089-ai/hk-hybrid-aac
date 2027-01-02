@@ -214,3 +214,71 @@ export function sanitizeSlmCandidates(raw: string, maxCount = 3): string[] {
   }
   return accepted;
 }
+
+/**
+ * Sanitize Tier 2 word-choice output into 1–5 char Hong Kong Traditional
+ * Cantonese chips, excluding already-selected tokens and visible Tier 1 words.
+ */
+export function sanitizeWordChips(
+  rawText: string,
+  selectedTokens: readonly string[],
+  excludeWords: readonly string[],
+  maxChips = 8,
+): string[] {
+  if (maxChips <= 0) return [];
+
+  // Strip closed or truncated <think> blocks (plus stray closing tag) and markdown fence markers while preserving inner text.
+  let stripped = rawText.replace(/<think>[\s\S]*?<\/think>/gi, '');
+  const lastClose = stripped.toLowerCase().lastIndexOf('</think>');
+  if (lastClose !== -1) {
+    stripped = stripped.slice(lastClose + '</think>'.length);
+  }
+  stripped = stripped
+    .replace(/<think>[\s\S]*$/gi, '')
+    .replace(/`{3}[a-zA-Z]*\s*/g, '')
+    .replace(/`{3}/g, '')
+    .trim();
+
+  if (!stripped) return [];
+
+  const blocked = new Set(
+    [...selectedTokens, ...excludeWords]
+      .map((w) => normalizeToHkTraditional(w.trim()))
+      .filter(Boolean),
+  );
+  const seen = new Set<string>();
+  const results: string[] = [];
+
+  // Split primarily by newline, also tolerating comma/slash separators from 0.6B–0.8B models.
+  const rawParts = stripped.split(/[\r\n,，、|｜/／]+/);
+
+  for (const part of rawParts) {
+    // Reject full-sentence or multi-clause fragments before stripping sentence punctuation.
+    if (/[。！？!?；;]/.test(part)) continue;
+
+    const cleaned = part
+      .replace(/^[\s\d.\-•*·()（）\[\]「」『』"'`]+/, '')
+      .replace(/[\s.,，、:：()（）\[\]「」『』"'`]+$/, '')
+      .trim();
+
+    if (!cleaned) continue;
+
+    const normalized = normalizeToHkTraditional(cleaned);
+
+    // Keep 1-char words (e.g., 水, 痛, 凍) up to 5-char short phrases (e.g., 唔舒服, 止痛藥).
+    const charLen = [...normalized].length;
+    if (charLen < 1 || charLen > 5) continue;
+
+    // Reject pure ASCII / digits or residual Simplified-only characters.
+    if (/^[A-Za-z0-9\s]+$/.test(normalized)) continue;
+    if (containsSimplifiedChinese(normalized)) continue;
+
+    if (blocked.has(normalized) || seen.has(normalized)) continue;
+
+    seen.add(normalized);
+    results.push(normalized);
+    if (results.length >= maxChips) break;
+  }
+
+  return results;
+}

@@ -2,11 +2,12 @@
  * Tier 2 SLM client orchestrator.
  *
  * Runs the on-device SLM strictly inside a dedicated ES-module Web Worker
- * (`slm.worker.ts`) and checks the split IndexedDB sentence cache before
- * dispatching inference:
- *   1. `accepted::${scenario}::${tokens.join('|')}`             (preset-agnostic)
- *   2. `auto::${activePreset}::${scenario}::${tokens.join('|')}` (preset-scoped)
- *   3. Worker inference on cache miss -> persist under `auto::`
+ * (`slm.worker.ts`) and checks the preset-scoped IndexedDB word-chip cache
+ * before dispatching inference:
+ *   1. `auto::words::v1::${activePreset}::${scenario}::${tokens.join('|')}`
+ *   2. Filter out currently visible Tier 1 `excludeWords` and `selectedTokens`
+ *      at display time (without invalidating cached 8-chip entries)
+ *   3. Worker inference on cache miss -> persist up to 8 chips under `auto::words::v1::`
  *
  * Single-flight rule: newer requests immediately interrupt and supersede any
  * in-flight generation, and stale `requestId` responses are dropped.
@@ -17,6 +18,7 @@ import {
   recordAcceptedSentence,
   saveAutoCachedSentences,
 } from '../db/aacDb';
+import { normalizeToHkTraditional } from '../engine/zhHkGuard';
 import { speakZhHk, type SpeakOptions } from '../services/tts';
 import {
   SLM_PRESETS,
@@ -29,13 +31,15 @@ import {
   type SlmWorkerResponse,
 } from '../types/aac';
 
-const MAX_CANDIDATES = 3;
+export const MAX_STORED_WORD_CHIPS = 8;
+export const MAX_DISPLAY_WORD_CHIPS = 6;
 const DEFAULT_DISPOSE_TIMEOUT_MS = 3000;
 
 export interface SlmGenerateRequest {
   preset?: SlmPresetId;
   scenario: ScenarioId;
   tokens: readonly string[];
+  excludeWords?: readonly string[];
   personalEntities?: readonly string[];
   systemPrompt?: string;
 }
@@ -94,15 +98,16 @@ export interface ISlmClient {
   /** Alias of `switchPreset` kept for existing callers. */
   setPreset(preset: SlmPresetId): Promise<void>;
   load(): Promise<void>;
-  /** Read-only split cache lookup (`accepted::` first, then current preset `auto::`). */
+  /** Read-only preset-scoped word-chip cache lookup filtered against `excludeWords` and `tokens`. */
   lookupCache(
     scenario: ScenarioId,
     tokens: readonly string[],
     preset?: SlmPresetId,
+    excludeWords?: readonly string[],
   ): Promise<CandidateDisplayItem[]>;
-  /** Cache-first single-flight expansion returning candidate items and source. */
+  /** Cache-first single-flight word-chip lookup returning up to 6 display-filtered items and source. */
   expand(request: SlmGenerateRequest): Promise<SlmExpandResult>;
-  /** Resolves to up to 3 sanitized zh-HK sentences. */
+  /** Resolves to up to 6 sanitized, display-filtered zh-HK word chips. */
   generate(request: SlmGenerateRequest): Promise<string[]>;
   /** Speak candidate via offline TTS and promote it into preset-agnostic `accepted::` cache. */
   acceptCandidate(
@@ -129,6 +134,7 @@ interface PendingGenerate {
   targetPreset: SlmPresetId;
   scenario: ScenarioId;
   tokens: string[];
+  excludeWords: string[];
   resolve: (result: SlmExpandResult) => void;
   reject: (reason: Error) => void;
 }
@@ -184,23 +190,25 @@ function errorBadge(preset: SlmPresetId, current: SlmRuntimeBadge): SlmRuntimeBa
   };
 }
 
-function mergeCandidates(
-  accepted: readonly string[],
-  auto: readonly string[],
-): CandidateDisplayItem[] {
-  const out: CandidateDisplayItem[] = [];
+export function filterDisplayWordChips(
+  chips: readonly string[],
+  selectedTokens: readonly string[],
+  excludeWords: readonly string[],
+  maxCount: number = MAX_DISPLAY_WORD_CHIPS,
+): string[] {
+  const blocked = new Set(
+    [...selectedTokens, ...excludeWords]
+      .map((w) => normalizeToHkTraditional(w.trim()))
+      .filter(Boolean),
+  );
   const seen = new Set<string>();
-  for (const text of accepted) {
-    if (!seen.has(text) && out.length < MAX_CANDIDATES) {
-      seen.add(text);
-      out.push({ text, source: 'accepted' });
-    }
-  }
-  for (const text of auto) {
-    if (!seen.has(text) && out.length < MAX_CANDIDATES) {
-      seen.add(text);
-      out.push({ text, source: 'auto' });
-    }
+  const out: string[] = [];
+  for (const raw of chips) {
+    const word = normalizeToHkTraditional(raw.trim());
+    if (!word || blocked.has(word) || seen.has(word)) continue;
+    seen.add(word);
+    out.push(word);
+    if (out.length >= maxCount) break;
   }
   return out;
 }
@@ -316,13 +324,19 @@ export function createSlmClient(
         activeGenerate = null;
         setBadge(msg.badge);
 
-        const cleaned = msg.candidates.slice(0, MAX_CANDIDATES);
+        const storedChips = msg.candidates.slice(0, MAX_STORED_WORD_CHIPS);
+        const visibleChips = filterDisplayWordChips(
+          storedChips,
+          done.tokens,
+          done.excludeWords,
+          MAX_DISPLAY_WORD_CHIPS,
+        );
         const savePreset = msg.badge.activePreset ?? done.targetPreset;
 
         void (async () => {
-          if (cleaned.length > 0 && done.seq === latestGenSeq) {
+          if (storedChips.length > 0 && done.seq === latestGenSeq) {
             await cache
-              .saveAuto(savePreset, done.scenario, done.tokens, cleaned)
+              .saveAuto(savePreset, done.scenario, done.tokens, storedChips)
               .catch(() => undefined);
           }
           if (done.seq !== latestGenSeq) {
@@ -330,7 +344,7 @@ export function createSlmClient(
             return;
           }
           done.resolve({
-            candidates: cleaned.map((text) => ({ text, source: 'slm' as const })),
+            candidates: visibleChips.map((text) => ({ text, source: 'slm' as const })),
             source: 'slm',
           });
         })();
@@ -466,14 +480,13 @@ export function createSlmClient(
     scenario: ScenarioId,
     tokens: readonly string[],
     preset?: SlmPresetId,
+    excludeWords: readonly string[] = [],
   ): Promise<CandidateDisplayItem[]> => {
     if (tokens.length === 0) return [];
-    const accepted = await cache.getAccepted(scenario, tokens);
-    if (accepted.length >= MAX_CANDIDATES) {
-      return mergeCandidates(accepted, []);
-    }
     const auto = await cache.getAuto(resolveCachePreset(preset), scenario, tokens);
-    return mergeCandidates(accepted, auto);
+    return filterDisplayWordChips(auto, tokens, excludeWords, MAX_DISPLAY_WORD_CHIPS).map(
+      (text) => ({ text, source: 'auto' as const }),
+    );
   };
 
   const expand = async (request: SlmGenerateRequest): Promise<SlmExpandResult> => {
@@ -484,29 +497,29 @@ export function createSlmClient(
 
     const mySeq = latestGenSeq;
     const tokensCopy = [...request.tokens];
+    const excludeCopy = [...(request.excludeWords ?? [])];
     const targetPreset = request.preset ?? requestedPreset;
     const cachePreset = resolveCachePreset(targetPreset);
 
-    // 1. Preset-agnostic accepted cache (always takes priority).
-    const accepted = await cache.getAccepted(request.scenario, tokensCopy);
-    if (mySeq !== latestGenSeq) {
-      return { candidates: [], source: 'aborted' };
-    }
-    if (accepted.length >= MAX_CANDIDATES) {
-      return { candidates: mergeCandidates(accepted, []), source: 'cache' };
-    }
-
-    // 2. Preset-scoped auto cache.
+    // 1. Preset-scoped word-chip cache, filtered against visible Tier 1 words & selected tokens.
     const auto = await cache.getAuto(cachePreset, request.scenario, tokensCopy);
     if (mySeq !== latestGenSeq) {
       return { candidates: [], source: 'aborted' };
     }
-    const cached = mergeCandidates(accepted, auto);
-    if (cached.length > 0) {
-      return { candidates: cached, source: 'cache' };
+    const visibleCached = filterDisplayWordChips(
+      auto,
+      tokensCopy,
+      excludeCopy,
+      MAX_DISPLAY_WORD_CHIPS,
+    );
+    if (visibleCached.length > 0) {
+      return {
+        candidates: visibleCached.map((text) => ({ text, source: 'auto' as const })),
+        source: 'cache',
+      };
     }
 
-    // 3. Cache miss -> dispatch single-flight generation to the worker.
+    // 2. Cache miss (or all cached chips currently visible in Tier 1) -> dispatch single-flight generation.
     const targetWorker = ensureWorker();
     const requestId = nextId('gen');
     const entities = request.personalEntities ? [...request.personalEntities] : undefined;
@@ -523,6 +536,7 @@ export function createSlmClient(
         targetPreset,
         scenario: request.scenario,
         tokens: tokensCopy,
+        excludeWords: excludeCopy,
         resolve,
         reject,
       };
@@ -532,6 +546,7 @@ export function createSlmClient(
         preset: targetPreset,
         scenario: request.scenario,
         tokens: tokensCopy,
+        excludeWords: excludeCopy,
         ...(entities ? { personalEntities: entities } : {}),
         ...(trimmedPrompt ? { systemPrompt: trimmedPrompt } : {}),
       });

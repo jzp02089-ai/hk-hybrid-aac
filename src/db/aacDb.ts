@@ -4,8 +4,8 @@
  * Stores
  *  - transitions   key `${scenario}::${prevWord}::${nextWord}`
  *  - sentenceCache split key namespace:
- *        accepted::${scenario}::${tokens.join('|')}                 (preset-agnostic)
- *        auto::${slmPreset}::${scenario}::${tokens.join('|')}       (preset-scoped)
+ *        accepted::${scenario}::${tokens.join('|')}                     (preset-agnostic)
+ *        auto::words::v1::${slmPreset}::${scenario}::${tokens.join('|')} (preset-scoped)
  *  - settings      single `AppSettings` row
  */
 import { openDB, type DBSchema, type IDBPDatabase } from 'idb';
@@ -35,6 +35,7 @@ import {
 export const DEFAULT_DB_NAME = 'hk-hybrid-aac';
 export const DB_VERSION = 4;
 export const MAX_CACHED_CANDIDATES = 3;
+export const MAX_CACHED_WORD_CHIPS = 8;
 
 interface AacDbSchema extends DBSchema {
   transitions: {
@@ -123,12 +124,14 @@ export function makeAcceptedCacheKey(scenario: ScenarioId, tokens: readonly stri
   return `accepted::${scenario}::${tokens.join('|')}`;
 }
 
+export const AUTO_CACHE_KEY_PREFIX = 'auto::words::v1::';
+
 export function makeAutoCacheKey(
   slmPreset: SlmPresetId,
   scenario: ScenarioId,
   tokens: readonly string[],
 ): string {
-  return `auto::${slmPreset}::${scenario}::${tokens.join('|')}`;
+  return `${AUTO_CACHE_KEY_PREFIX}${slmPreset}::${scenario}::${tokens.join('|')}`;
 }
 
 // ---------------------------------------------------------------------------
@@ -242,14 +245,14 @@ export async function getAutoCachedSentences(
   return row ? row.candidates : [];
 }
 
-/** Auto-cached SLM generations are scoped to the preset that produced them. */
+/** Auto-cached SLM generations are scoped to the preset that produced them (up to 8 word chips). */
 export async function saveAutoCachedSentences(
   slmPreset: SlmPresetId,
   scenario: ScenarioId,
   tokens: readonly string[],
   candidates: readonly string[],
 ): Promise<SentenceCacheRecord | null> {
-  const cleaned = candidates.slice(0, MAX_CACHED_CANDIDATES);
+  const cleaned = candidates.slice(0, MAX_CACHED_WORD_CHIPS);
   if (cleaned.length === 0) return null;
   const record: SentenceCacheRecord = {
     key: makeAutoCacheKey(slmPreset, scenario, tokens),
@@ -267,18 +270,22 @@ export async function saveAutoCachedSentences(
 
 /**
  * Accepted sentences first, then auto-cached ones from the *current* preset
- * only (never another preset's), max 3 unique.
+ * only (never another preset's), max 3 unique. When `excludeWords` is provided,
+ * filters matching auto-cached entries at display time.
  */
 export async function lookupSentenceCandidates(
   slmPreset: SlmPresetId,
   scenario: ScenarioId,
   tokens: readonly string[],
+  excludeWords?: readonly string[],
 ): Promise<CandidateDisplayItem[]> {
   if (tokens.length === 0) return [];
   const [accepted, auto] = await Promise.all([
     getAcceptedSentences(scenario, tokens),
     getAutoCachedSentences(slmPreset, scenario, tokens),
   ]);
+  const blocked =
+    excludeWords !== undefined ? new Set([...tokens, ...excludeWords]) : null;
   const out: CandidateDisplayItem[] = [];
   const seen = new Set<string>();
   for (const text of accepted) {
@@ -288,6 +295,7 @@ export async function lookupSentenceCandidates(
     }
   }
   for (const text of auto) {
+    if (blocked?.has(text)) continue;
     if (!seen.has(text) && out.length < MAX_CACHED_CANDIDATES) {
       seen.add(text);
       out.push({ text, source: 'auto' });

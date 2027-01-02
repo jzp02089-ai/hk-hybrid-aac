@@ -15,8 +15,12 @@ import {
   getPresetPromptProfile,
   type SlmChatMessage,
 } from '../engine/slmPrompts';
-export { AAC_PATIENT_ROLE_PROMPT, AAC_FEW_SHOT_MESSAGES } from '../engine/slmPrompts';
-import { sanitizeSlmCandidates } from '../engine/zhHkGuard';
+export {
+  AAC_WORD_CHOICE_SYSTEM_PROMPT,
+  AAC_WORD_CHOICE_FEW_SHOT,
+  buildWordChoiceUserMessage,
+} from '../engine/slmPrompts';
+import { sanitizeWordChips } from '../engine/zhHkGuard';
 import {
   SLM_PRESETS,
   type SlmExecutionBackend,
@@ -624,6 +628,7 @@ async function runGenerateOnce(
     preset: activePreset,
     scenario: request.scenario,
     tokens: request.tokens,
+    excludeWords: request.excludeWords,
     personalEntities: request.personalEntities,
     customSystemPrompt: request.systemPrompt,
   });
@@ -651,7 +656,7 @@ async function runGenerateOnce(
   const newTokenIds = sequences.slice(null, [inputLength, null]);
   const decoded = tokenizer.batch_decode(newTokenIds, { skip_special_tokens: true });
   const rawText = Array.isArray(decoded) ? (decoded[0] ?? '') : '';
-  return sanitizeSlmCandidates(rawText, 3);
+  return sanitizeWordChips(rawText, request.tokens, request.excludeWords, 8);
 }
 
 function getPostGenerateFallbackAttempts(failedAttempt: LoadAttempt, error: unknown): LoadAttempt[] {

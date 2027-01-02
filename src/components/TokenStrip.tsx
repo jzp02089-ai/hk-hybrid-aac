@@ -4,6 +4,7 @@ export interface TokenStripProps {
   tokens: string[];
   isExpanding: boolean;
   tier2Enabled: boolean;
+  tier2Ready?: boolean;
   onRemoveToken: (index: number) => void;
   onSpeakLiteral: () => void;
   onExpand: () => void;
@@ -17,6 +18,7 @@ export function TokenStrip({
   tokens,
   isExpanding,
   tier2Enabled,
+  tier2Ready = true,
   onRemoveToken,
   onSpeakLiteral,
   onExpand,
@@ -52,15 +54,15 @@ export function TokenStrip({
           disabled={empty}
           className={`${BTN} bg-emerald-700 hover:bg-emerald-800`}
         >
-          直接讀出原詞
+          讀出已揀詞彙
         </button>
         <button
           type="button"
           onClick={onExpand}
-          disabled={empty || isExpanding || !tier2Enabled}
+          disabled={empty || isExpanding || !tier2Enabled || !tier2Ready}
           className={`${BTN} bg-sky-800 hover:bg-sky-900`}
         >
-          {isExpanding ? '生成緊…' : 'AI 擴展句子'}
+          {isExpanding ? '搵緊詞彙…' : 'AI 補充詞彙'}
         </button>
         <button
           type="button"

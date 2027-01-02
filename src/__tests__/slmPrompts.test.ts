@@ -1,67 +1,62 @@
 import { describe, expect, it } from 'vitest';
 import {
-  AAC_FEW_SHOT_MESSAGES,
-  AAC_PATIENT_ROLE_PROMPT,
+  AAC_WORD_CHOICE_FEW_SHOT,
+  AAC_WORD_CHOICE_SYSTEM_PROMPT,
   DEFAULT_PRESET_PROMPTS,
   SLM_PRESET_PROMPT_PROFILES,
   buildSlmMessages,
+  buildWordChoiceUserMessage,
   getPresetPromptProfile,
   resolvePresetSystemPrompt,
 } from '../engine/slmPrompts';
-import { findSimplifiedChars, sanitizeSlmCandidates } from '../engine/zhHkGuard';
+import { findSimplifiedChars, sanitizeWordChips } from '../engine/zhHkGuard';
 import { SLM_PRESET_IDS } from '../types/aac';
 
-describe('slmPrompts patient-role prompt and 3-shot examples', () => {
-  it('uses AAC_PATIENT_ROLE_PROMPT and all 3 shots across all presets with distinct decoding configs', () => {
+describe('slmPrompts word-choice prompt and 3-shot examples', () => {
+  it('uses AAC_WORD_CHOICE_SYSTEM_PROMPT, 3-shot examples, and short word-list decoding across all presets', () => {
     for (const id of SLM_PRESET_IDS) {
       const profile = getPresetPromptProfile(id);
-      expect(DEFAULT_PRESET_PROMPTS[id]).toBe(AAC_PATIENT_ROLE_PROMPT);
-      expect(profile.defaultSystemPrompt).toBe(AAC_PATIENT_ROLE_PROMPT);
-      expect(profile.fewShot).toBe(AAC_FEW_SHOT_MESSAGES);
+      expect(DEFAULT_PRESET_PROMPTS[id]).toBe(AAC_WORD_CHOICE_SYSTEM_PROMPT);
+      expect(profile.defaultSystemPrompt).toBe(AAC_WORD_CHOICE_SYSTEM_PROMPT);
+      expect(profile.fewShot).toBe(AAC_WORD_CHOICE_FEW_SHOT);
       expect(profile.fewShot).toHaveLength(6);
+      expect(profile.decoding).toEqual({
+        max_new_tokens: 36,
+        do_sample: true,
+        temperature: 0.7,
+        top_p: 0.8,
+        repetition_penalty: 1.1,
+      });
     }
-
-    const lightweight = getPresetPromptProfile('lightweight');
-    const balanced = getPresetPromptProfile('balanced');
-    const quality = getPresetPromptProfile('quality');
-
-    expect(lightweight.decoding.temperature).toBeLessThan(balanced.decoding.temperature);
-    expect(balanced.decoding.temperature).toBeLessThan(quality.decoding.temperature);
-    expect(lightweight.decoding.max_new_tokens).toBeLessThan(balanced.decoding.max_new_tokens);
-    expect(balanced.decoding.max_new_tokens).toBeLessThan(quality.decoding.max_new_tokens);
   });
 
-  it('includes the out-of-order aphasia example and avoids inventing temperature in Shot 1', () => {
-    expect(AAC_FEW_SHOT_MESSAGES[0]).toEqual({
-      role: 'user',
-      content: '場景：醫院病房｜詞彙：唔該、姑娘、飲水',
-    });
-    expect(AAC_FEW_SHOT_MESSAGES[1].content).not.toMatch(/[暖凍]/);
-
-    expect(AAC_FEW_SHOT_MESSAGES[4]).toEqual({
-      role: 'user',
-      content: '場景：屋企日常｜詞彙：痛、頭、暈、想、瞓',
-    });
-    expect(AAC_FEW_SHOT_MESSAGES[5].content).toBe(
-      [
-        '我個頭好痛又有啲暈，我想瞓陣先。',
-        '我依家頭痛頭暈，想抖一抖瞓覺。',
-        '我覺得個頭好痛好暈，想瞓陣呀。',
-      ].join('\n'),
-    );
-  });
-
-  it('passes zhHkGuard unchanged for every few-shot assistant turn', () => {
-    for (const msg of AAC_FEW_SHOT_MESSAGES) {
+  it('passes sanitizeWordChips unchanged for all 8 chips in every few-shot assistant turn', () => {
+    for (const msg of AAC_WORD_CHOICE_FEW_SHOT) {
       if (msg.role === 'assistant') {
-        expect(sanitizeSlmCandidates(msg.content, 3)).toEqual(msg.content.split('\n'));
+        expect(sanitizeWordChips(msg.content, [], [], 8)).toEqual(msg.content.split('\n'));
       }
     }
   });
 
+  it('formats buildWordChoiceUserMessage with capped excludeWords and optional personalEntities', () => {
+    expect(buildWordChoiceUserMessage('醫院病房', ['唔該'], [])).toBe(
+      '場景：醫院病房｜已揀：唔該｜畫面已有：無',
+    );
+    expect(
+      buildWordChoiceUserMessage(
+        '醫院病房',
+        ['唔該', '幫手'],
+        Array.from({ length: 15 }, (_, i) => `詞${i}`),
+        ['阿明', ' ', '暖水壺'],
+      ),
+    ).toBe(
+      '場景：醫院病房｜已揀：唔該、幫手｜畫面已有：詞0、詞1、詞2、詞3、詞4、詞5、詞6、詞7、詞8、詞9、詞10、詞11｜常用人名／事物：阿明、暖水壺',
+    );
+  });
+
   it('contains zero Simplified Chinese across prompt, few-shot turns, and summaries', () => {
-    expect(findSimplifiedChars(AAC_PATIENT_ROLE_PROMPT)).toEqual([]);
-    for (const msg of AAC_FEW_SHOT_MESSAGES) {
+    expect(findSimplifiedChars(AAC_WORD_CHOICE_SYSTEM_PROMPT)).toEqual([]);
+    for (const msg of AAC_WORD_CHOICE_FEW_SHOT) {
       expect(findSimplifiedChars(msg.content)).toEqual([]);
     }
     for (const id of SLM_PRESET_IDS) {
@@ -72,45 +67,28 @@ describe('slmPrompts patient-role prompt and 3-shot examples', () => {
   });
 
   it('resolves custom prompt overrides with fallback to the preset default', () => {
-    expect(resolvePresetSystemPrompt('balanced', {})).toBe(AAC_PATIENT_ROLE_PROMPT);
+    expect(resolvePresetSystemPrompt('balanced', {})).toBe(AAC_WORD_CHOICE_SYSTEM_PROMPT);
     expect(resolvePresetSystemPrompt('balanced', { balanced: '   ' })).toBe(
-      AAC_PATIENT_ROLE_PROMPT,
+      AAC_WORD_CHOICE_SYSTEM_PROMPT,
     );
     expect(resolvePresetSystemPrompt('balanced', { balanced: '自訂提示詞' })).toBe('自訂提示詞');
-    expect(resolvePresetSystemPrompt('quality', { balanced: '自訂提示詞' })).toBe(
-      AAC_PATIENT_ROLE_PROMPT,
-    );
   });
 
-  it('builds chat messages with custom override, personalEntities, 3-shot examples, and scenario turn', () => {
+  it('builds chat messages including excludeWords and personalEntities in the user turn', () => {
     const messages = buildSlmMessages({
-      preset: 'quality',
-      scenario: 'hospital',
-      tokens: ['唔該', '幫我'],
-      personalEntities: ['阿明', ' '],
-      customSystemPrompt: '請保持極短廣東話回覆。',
+      preset: 'balanced',
+      scenario: 'dining',
+      tokens: ['想飲', '奶茶'],
+      excludeWords: ['走冰', '熱'],
+      personalEntities: ['阿芳'],
+      customSystemPrompt: '請提供額外短詞。',
     });
 
-    expect(messages[0].role).toBe('system');
-    expect(messages[0].content).toContain('請保持極短廣東話回覆。');
-    expect(messages[0].content).toContain('個人常用名稱（有需要時自然用）：阿明');
-    // 1 system + 6 few-shot + 1 live user turn
     expect(messages).toHaveLength(8);
+    expect(messages[0]).toEqual({ role: 'system', content: '請提供額外短詞。' });
     expect(messages[messages.length - 1]).toEqual({
       role: 'user',
-      content: '場景：醫院病房｜詞彙：唔該、幫我',
+      content: '場景：食飯飲茶｜已揀：想飲、奶茶｜畫面已有：走冰、熱｜常用人名／事物：阿芳',
     });
-  });
-
-  it('includes all 3 few-shot examples when building lightweight messages', () => {
-    const messages = buildSlmMessages({
-      preset: 'lightweight',
-      scenario: 'dining',
-      tokens: ['飲水'],
-    });
-    // 1 system + 6 few-shot + 1 live user turn
-    expect(messages).toHaveLength(8);
-    expect(messages[0].content).toBe(AAC_PATIENT_ROLE_PROMPT);
-    expect(messages[0].content).not.toContain('個人常用名稱');
   });
 });

@@ -102,20 +102,66 @@ describe('transition persistence', () => {
 describe('sentenceCache split keys', () => {
   it('builds the documented key formats', () => {
     expect(makeAcceptedCacheKey('home', ['我', '想'])).toBe('accepted::home::我|想');
-    expect(makeAutoCacheKey('quality', 'home', ['我', '想'])).toBe('auto::quality::home::我|想');
+    expect(makeAutoCacheKey('quality', 'home', ['我', '想'])).toBe('auto::words::v1::quality::home::我|想');
   });
 
   it('stores accepted and auto rows under different namespaces', async () => {
     await recordAcceptedSentence('home', ['我', '想'], '我想飲水');
-    await saveAutoCachedSentences('balanced', 'home', ['我', '想'], ['我想食飯']);
+    await saveAutoCachedSentences('balanced', 'home', ['我', '想'], ['開燈', '冷氣']);
     const db = await openAacDb();
     const keys = (await db.getAllKeys('sentenceCache')).map(String).sort();
-    expect(keys).toEqual(['accepted::home::我|想', 'auto::balanced::home::我|想']);
+    expect(keys).toEqual(['accepted::home::我|想', 'auto::words::v1::balanced::home::我|想']);
+  });
+
+  it('stores up to 8 auto-cached word chips per entry', async () => {
+    const tenChips = ['醫生', '開燈', '冷氣', '張被', '廁所', '止痛藥', '眼鏡', '電話', '飲品', '枕頭'];
+    const saved = await saveAutoCachedSentences('balanced', 'hospital', ['唔該'], tenChips);
+    expect(saved?.candidates).toHaveLength(8);
+    expect(await getAutoCachedSentences('balanced', 'hospital', ['唔該'])).toEqual(tenChips.slice(0, 8));
+  });
+
+  it('ignores legacy auto:: and auto::v2:: rows while keeping accepted:: user-confirmed entries intact', async () => {
+    const tokens = ['唔該', '飲水'];
+    const db = await openAacDb();
+    await db.put('sentenceCache', {
+      key: 'auto::balanced::hospital::唔該|飲水',
+      scope: 'auto',
+      scenario: 'hospital',
+      tokens,
+      slmPreset: 'balanced',
+      candidates: ['舊版暖水建議。'],
+      updatedAt: Date.now(),
+      hitCount: 0,
+    });
+    await db.put('sentenceCache', {
+      key: 'auto::v2::balanced::hospital::唔該|飲水',
+      scope: 'auto',
+      scenario: 'hospital',
+      tokens,
+      slmPreset: 'balanced',
+      candidates: ['舊版句子建議。'],
+      updatedAt: Date.now(),
+      hitCount: 0,
+    });
+    await recordAcceptedSentence('hospital', tokens, '唔該姑娘，我想飲杯水。');
+
+    expect(await getAutoCachedSentences('balanced', 'hospital', tokens)).toEqual([]);
+    expect(await lookupSentenceCandidates('balanced', 'hospital', tokens)).toEqual([
+      { text: '唔該姑娘，我想飲杯水。', source: 'accepted' },
+    ]);
+  });
+
+  it('filters auto-cached entries against excludeWords at display time when provided', async () => {
+    await saveAutoCachedSentences('balanced', 'hospital', ['唔該'], ['醫生', '開燈', '冷氣', '張被']);
+    expect(await lookupSentenceCandidates('balanced', 'hospital', ['唔該'], ['醫生', '冷氣'])).toEqual([
+      { text: '開燈', source: 'auto' },
+      { text: '張被', source: 'auto' },
+    ]);
   });
 
   it('never serves another preset\'s auto cache, but always serves accepted sentences', async () => {
     const tokens = ['我', '好', '痛'];
-    await saveAutoCachedSentences('lightweight', 'hospital', tokens, ['我好痛呀']);
+    await saveAutoCachedSentences('lightweight', 'hospital', tokens, ['心口']);
     await recordAcceptedSentence('hospital', tokens, '我頭好痛');
 
     expect(await getAutoCachedSentences('quality', 'hospital', tokens)).toEqual([]);
@@ -125,7 +171,7 @@ describe('sentenceCache split keys', () => {
     const same = await lookupSentenceCandidates('lightweight', 'hospital', tokens);
     expect(same).toEqual([
       { text: '我頭好痛', source: 'accepted' },
-      { text: '我好痛呀', source: 'auto' },
+      { text: '心口', source: 'auto' },
     ]);
   });
 
@@ -142,8 +188,8 @@ describe('sentenceCache split keys', () => {
 
   it('clearSentenceCache("auto") keeps accepted rows; "all" clears everything', async () => {
     await recordAcceptedSentence('home', ['我'], '我想休息');
-    await saveAutoCachedSentences('balanced', 'home', ['我'], ['我想食飯']);
-    await saveAutoCachedSentences('quality', 'home', ['我'], ['我想飲茶']);
+    await saveAutoCachedSentences('balanced', 'home', ['我'], ['開燈']);
+    await saveAutoCachedSentences('quality', 'home', ['我'], ['冷氣']);
 
     await clearSentenceCache('auto');
     const db = await openAacDb();

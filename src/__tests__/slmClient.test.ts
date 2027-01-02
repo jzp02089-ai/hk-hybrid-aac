@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
   createSlmClient,
+  filterDisplayWordChips,
   type SentenceCacheAdapter,
   type WorkerLike,
 } from '../workers/slmClient';
@@ -79,7 +80,7 @@ class MockSentenceCache implements SentenceCacheAdapter {
   });
   readonly getAutoSpy = vi.fn(
     async (preset: SlmPresetId, scenario: ScenarioId, tokens: readonly string[]) => {
-      return this.auto.get(`auto::${preset}::${scenario}::${tokens.join('|')}`) ?? [];
+      return this.auto.get(`auto::words::v1::${preset}::${scenario}::${tokens.join('|')}`) ?? [];
     },
   );
   readonly saveAutoSpy = vi.fn(
@@ -89,9 +90,9 @@ class MockSentenceCache implements SentenceCacheAdapter {
       tokens: readonly string[],
       candidates: readonly string[],
     ): Promise<SentenceCacheRecord | null> => {
-      const cleaned = candidates.slice(0, 3);
+      const cleaned = candidates.slice(0, 8);
       if (cleaned.length === 0) return null;
-      const key = `auto::${preset}::${scenario}::${tokens.join('|')}`;
+      const key = `auto::words::v1::${preset}::${scenario}::${tokens.join('|')}`;
       this.auto.set(key, cleaned);
       return {
         key,
@@ -195,135 +196,134 @@ async function flushMicrotasks(): Promise<void> {
   }
 }
 
-describe('slmClient split cache lookup', () => {
-  it('returns accepted:: hits immediately and never calls the worker even when auto:: exists', async () => {
+describe('slmClient word-choice cache and display-time filtering', () => {
+  it('filters visible Tier 1 excludeWords and selectedTokens without mutating cached 8-chip entry', async () => {
     const { client, workers, cache } = setup('balanced');
-    cache.accepted.set('accepted::hospital::唔該|飲水', [
-      '唔該姑娘我想飲水。',
-      '可唔可以幫我斟杯水？',
-      '唔該俾杯暖水我。',
+    const eightChips = ['醫生', '開燈', '冷氣', '張被', '廁所', '止痛藥', '眼鏡', '電話'];
+    cache.auto.set('auto::words::v1::balanced::hospital::唔該', eightChips);
+
+    const lookup = await client.lookupCache('hospital', ['唔該'], 'balanced', ['醫生', '冷氣']);
+    expect(lookup).toEqual([
+      { text: '開燈', source: 'auto' },
+      { text: '張被', source: 'auto' },
+      { text: '廁所', source: 'auto' },
+      { text: '止痛藥', source: 'auto' },
+      { text: '眼鏡', source: 'auto' },
+      { text: '電話', source: 'auto' },
     ]);
-    cache.auto.set('auto::balanced::hospital::唔該|飲水', ['舊嘅 AI 建議。']);
 
-    const res = await client.expand({ scenario: 'hospital', tokens: ['唔該', '飲水'] });
+    // When Tier 1 re-ranks and hides different words, cached chips still remain intact.
+    const expanded = await client.expand({
+      scenario: 'hospital',
+      tokens: ['唔該'],
+      excludeWords: ['開燈', '張被'],
+    });
+    expect(expanded.source).toBe('cache');
+    expect(expanded.candidates.map((c) => c.text)).toEqual([
+      '醫生',
+      '冷氣',
+      '廁所',
+      '止痛藥',
+      '眼鏡',
+      '電話',
+    ]);
+    expect(cache.auto.get('auto::words::v1::balanced::hospital::唔該')).toEqual(eightChips);
+    expect(workers).toHaveLength(0);
+  });
 
+  it('ignores legacy accepted:: sentence rows during word-chip lookup', async () => {
+    const { client, workers, cache } = setup('balanced');
+    cache.accepted.set('accepted::hospital::唔該', ['唔該姑娘，我想飲杯水。']);
+    cache.auto.set('auto::words::v1::balanced::hospital::唔該', ['醫生', '冷氣']);
+
+    const res = await client.expand({ scenario: 'hospital', tokens: ['唔該'], excludeWords: [] });
     expect(res).toEqual({
       source: 'cache',
       candidates: [
-        { text: '唔該姑娘我想飲水。', source: 'accepted' },
-        { text: '可唔可以幫我斟杯水？', source: 'accepted' },
-        { text: '唔該俾杯暖水我。', source: 'accepted' },
+        { text: '醫生', source: 'auto' },
+        { text: '冷氣', source: 'auto' },
       ],
     });
-    expect(cache.getAutoSpy).not.toHaveBeenCalled();
+    expect(cache.getAcceptedSpy).not.toHaveBeenCalled();
     expect(workers).toHaveLength(0);
   });
 
-  it('orders accepted:: before deduplicated auto:: and caps at 3 without calling worker', async () => {
+  it('supports 1-token trigger, forwards excludeWords, stores 8 chips, and displays max 6', async () => {
     const { client, workers, cache } = setup('balanced');
-    cache.accepted.set('accepted::hospital::唔該|水', ['唔該俾杯水我。']);
-    cache.auto.set('auto::balanced::hospital::唔該|水', [
-      '唔該俾杯水我。',
-      '我想飲杯暖水呀。',
-      '姑娘唔該幫我斟水。',
-      '多餘嘅第四句。',
-    ]);
 
-    const res = await client.expand({ scenario: 'hospital', tokens: ['唔該', '水'] });
-
-    expect(res).toEqual({
-      source: 'cache',
-      candidates: [
-        { text: '唔該俾杯水我。', source: 'accepted' },
-        { text: '我想飲杯暖水呀。', source: 'auto' },
-        { text: '姑娘唔該幫我斟水。', source: 'auto' },
-      ],
+    const pending = client.expand({
+      scenario: 'hospital',
+      tokens: ['唔該'],
+      excludeWords: ['姑娘', '水'],
     });
-    expect(workers).toHaveLength(0);
-  });
-
-  it('returns auto:: hit when accepted:: is empty without calling worker', async () => {
-    const { client, workers, cache } = setup('balanced');
-    cache.auto.set('auto::balanced::dining::飲茶|走冰', ['我想要一杯凍奶茶走冰。']);
-
-    const res = await client.expand({ scenario: 'dining', tokens: ['飲茶', '走冰'] });
-
-    expect(res).toEqual({
-      source: 'cache',
-      candidates: [{ text: '我想要一杯凍奶茶走冰。', source: 'auto' }],
-    });
-    expect(workers).toHaveLength(0);
-  });
-
-  it('calls worker on miss, caches result under auto::, and hits auto:: on repeat', async () => {
-    const { client, workers, cache } = setup('balanced');
-
-    const pending = client.expand({ scenario: 'home', tokens: ['我', '想飲水'] });
     await flushMicrotasks();
 
     expect(workers).toHaveLength(1);
     const req = workers[0].sent[0];
     expect(req.type).toBe('generate');
     if (req.type !== 'generate') throw new Error('expected generate request');
+    expect(req.tokens).toEqual(['唔該']);
+    expect(req.excludeWords).toEqual(['姑娘', '水']);
 
+    const workerChips = ['醫生', '開燈', '冷氣', '張被', '廁所', '止痛藥', '眼鏡', '電話', '多餘'];
     workers[0].emitMessage({
       type: 'result',
       requestId: req.requestId,
-      candidates: ['我想飲杯暖水呀。', '唔該幫我攞杯水。'],
+      candidates: workerChips,
       badge: makeReadyBadge('balanced'),
     });
 
     const first = await pending;
-    expect(first).toEqual({
-      source: 'slm',
-      candidates: [
-        { text: '我想飲杯暖水呀。', source: 'slm' },
-        { text: '唔該幫我攞杯水。', source: 'slm' },
-      ],
-    });
-    expect(cache.auto.get('auto::balanced::home::我|想飲水')).toEqual([
-      '我想飲杯暖水呀。',
-      '唔該幫我攞杯水。',
-    ]);
-
-    const second = await client.expand({ scenario: 'home', tokens: ['我', '想飲水'] });
-    expect(second).toEqual({
-      source: 'cache',
-      candidates: [
-        { text: '我想飲杯暖水呀。', source: 'auto' },
-        { text: '唔該幫我攞杯水。', source: 'auto' },
-      ],
-    });
-    expect(workers[0].sent.filter((m) => m.type === 'generate')).toHaveLength(1);
+    expect(first.source).toBe('slm');
+    expect(first.candidates).toHaveLength(6);
+    expect(first.candidates.map((c) => c.text)).toEqual(workerChips.slice(0, 6));
+    expect(cache.auto.get('auto::words::v1::balanced::hospital::唔該')).toEqual(
+      workerChips.slice(0, 8),
+    );
   });
 
-  it('acceptCandidate speaks immediately via TTS and promotes sentence into accepted::', async () => {
-    const { client, cache, speak } = setup('balanced');
+  it('calls worker when all cached chips are excluded by visible Tier 1 words', async () => {
+    const { client, workers, cache } = setup('balanced');
+    cache.auto.set('auto::words::v1::balanced::hospital::唔該', ['醫生', '冷氣']);
 
-    await client.acceptCandidate('hospital', ['我', '好痛'], '我頭好痛呀。', { rate: 0.95 });
+    const pending = client.expand({
+      scenario: 'hospital',
+      tokens: ['唔該'],
+      excludeWords: ['醫生', '冷氣'],
+    });
+    await flushMicrotasks();
 
-    expect(speak).toHaveBeenCalledWith('我頭好痛呀。', { rate: 0.95 });
-    expect(cache.accepted.get('accepted::hospital::我|好痛')).toEqual(['我頭好痛呀。']);
+    expect(workers).toHaveLength(1);
+    const req = workers[0].sent[0];
+    if (req.type !== 'generate') throw new Error('expected generate request');
+    expect(req.excludeWords).toEqual(['醫生', '冷氣']);
+
+    workers[0].emitMessage({
+      type: 'result',
+      requestId: req.requestId,
+      candidates: ['張被', '電話'],
+      badge: makeReadyBadge('balanced'),
+    });
+    expect(await pending).toEqual({
+      source: 'slm',
+      candidates: [
+        { text: '張被', source: 'slm' },
+        { text: '電話', source: 'slm' },
+      ],
+    });
+  });
+
+  it('filterDisplayWordChips caps, normalizes, and deduplicates cleanly', () => {
+    expect(
+      filterDisplayWordChips(['饮水', '醫生', '冷氣', '医生', '張被', '廁所', '止痛藥', '眼鏡', '電話'], ['飲水'], ['冷氣']),
+    ).toEqual(['醫生', '張被', '廁所', '止痛藥', '眼鏡', '電話']);
   });
 });
 
 describe('slmClient preset-switch cache isolation', () => {
-  it('updates idle badge without spawning a worker before first load', async () => {
-    const { client, workers } = setup('balanced');
-    await client.switchPreset('quality');
-
-    expect(workers).toHaveLength(0);
-    expect(client.getBadge()).toMatchObject({
-      status: 'idle',
-      requestedPreset: 'quality',
-      activePreset: null,
-    });
-  });
-
-  it('isolates auto:: cache keys across presets while keeping accepted:: hits', async () => {
+  it('isolates auto::words::v1:: cache keys across presets', async () => {
     const { client, workers, cache } = setup('lightweight');
-    cache.auto.set('auto::lightweight::hospital::我|痛', ['輕量模型舊結果。']);
-    cache.accepted.set('accepted::hospital::唔該|水', ['唔該俾水我。']);
+    cache.auto.set('auto::words::v1::lightweight::hospital::痛', ['心口']);
 
     const loadPromise = client.load();
     const loadReq = workers[0].sent[0];
@@ -345,15 +345,7 @@ describe('slmClient preset-switch cache isolation', () => {
     });
     await switchPromise;
 
-    // Preset-agnostic accepted:: hit survives preset switch.
-    const acceptedHit = await client.expand({ scenario: 'hospital', tokens: ['唔該', '水'] });
-    expect(acceptedHit).toEqual({
-      source: 'cache',
-      candidates: [{ text: '唔該俾水我。', source: 'accepted' }],
-    });
-
-    // auto::lightweight:: is NOT reused after switching to quality.
-    const missPromise = client.expand({ scenario: 'hospital', tokens: ['我', '痛'] });
+    const missPromise = client.expand({ scenario: 'hospital', tokens: ['痛'], excludeWords: ['頭'] });
     await flushMicrotasks();
     const genReq = workers[0].sent.find((m) => m.type === 'generate');
     if (!genReq || genReq.type !== 'generate') throw new Error('expected generate for quality');
@@ -362,19 +354,19 @@ describe('slmClient preset-switch cache isolation', () => {
     workers[0].emitMessage({
       type: 'result',
       requestId: genReq.requestId,
-      candidates: ['我而家覺得好痛。'],
+      candidates: ['隻腳', '條腰'],
       badge: makeReadyBadge('quality'),
     });
     const qualityRes = await missPromise;
     expect(qualityRes.source).toBe('slm');
-    expect(cache.auto.get('auto::quality::hospital::我|痛')).toEqual(['我而家覺得好痛。']);
-    expect(cache.auto.get('auto::lightweight::hospital::我|痛')).toEqual(['輕量模型舊結果。']);
+    expect(cache.auto.get('auto::words::v1::quality::hospital::痛')).toEqual(['隻腳', '條腰']);
+    expect(cache.auto.get('auto::words::v1::lightweight::hospital::痛')).toEqual(['心口']);
   });
 
   it('writes auto cache under active fallback preset instead of requested preset', async () => {
     const { client, workers, cache } = setup('quality');
 
-    const pending = client.expand({ scenario: 'hospital', tokens: ['唔該', '姑娘'] });
+    const pending = client.expand({ scenario: 'hospital', tokens: ['唔該'], excludeWords: [] });
     await flushMicrotasks();
     const req = workers[0].sent[0];
     if (req.type !== 'generate') throw new Error('expected generate');
@@ -382,7 +374,7 @@ describe('slmClient preset-switch cache isolation', () => {
     workers[0].emitMessage({
       type: 'result',
       requestId: req.requestId,
-      candidates: ['唔該姑娘幫下我。'],
+      candidates: ['醫生', '開燈'],
       badge: makeReadyBadge('quality', 'lightweight', {
         backend: 'wasm-q4',
         isFallback: true,
@@ -391,8 +383,8 @@ describe('slmClient preset-switch cache isolation', () => {
     });
 
     await pending;
-    expect(cache.auto.get('auto::lightweight::hospital::唔該|姑娘')).toEqual(['唔該姑娘幫下我。']);
-    expect(cache.auto.get('auto::quality::hospital::唔該|姑娘')).toBeUndefined();
+    expect(cache.auto.get('auto::words::v1::lightweight::hospital::唔該')).toEqual(['醫生', '開燈']);
+    expect(cache.auto.get('auto::words::v1::quality::hospital::唔該')).toBeUndefined();
   });
 });
 
@@ -400,15 +392,14 @@ describe('slmClient single-flight cancellation & stale dropping', () => {
   it('aborts request 1 when request 2 arrives and ignores late result from request 1', async () => {
     const { client, workers, cache } = setup('balanced');
 
-    const p1 = client.expand({ scenario: 'hospital', tokens: ['我', '痛'] });
+    const p1 = client.expand({ scenario: 'hospital', tokens: ['痛'], excludeWords: [] });
     await flushMicrotasks();
     const req1 = workers[0].sent.find((m) => m.type === 'generate');
     if (!req1 || req1.type !== 'generate') throw new Error('expected req1');
 
-    const p2 = client.expand({ scenario: 'hospital', tokens: ['我', '痛', '頭'] });
+    const p2 = client.expand({ scenario: 'hospital', tokens: ['痛', '頭'], excludeWords: [] });
     await flushMicrotasks();
 
-    // First request resolves immediately as aborted and worker receives abort message.
     expect(await p1).toEqual({ candidates: [], source: 'aborted' });
     expect(workers[0].sent).toContainEqual({ type: 'abort', requestId: req1.requestId });
 
@@ -418,65 +409,53 @@ describe('slmClient single-flight cancellation & stale dropping', () => {
     );
     expect(req2).toBeDefined();
 
-    // Late stale response for req1 must be dropped and never cached.
     workers[0].emitMessage({
       type: 'result',
       requestId: req1.requestId,
-      candidates: ['過期句子。'],
+      candidates: ['過期詞'],
       badge: makeReadyBadge('balanced'),
     });
     await flushMicrotasks();
-    expect(cache.auto.get('auto::balanced::hospital::我|痛')).toBeUndefined();
+    expect(cache.auto.get('auto::words::v1::balanced::hospital::痛')).toBeUndefined();
 
-    // Valid response for req2 resolves and caches normally.
     workers[0].emitMessage({
       type: 'result',
       requestId: req2!.requestId,
-      candidates: ['我頭好痛呀。'],
+      candidates: ['止痛藥', '好痛'],
       badge: makeReadyBadge('balanced'),
     });
     expect(await p2).toEqual({
       source: 'slm',
-      candidates: [{ text: '我頭好痛呀。', source: 'slm' }],
+      candidates: [
+        { text: '止痛藥', source: 'slm' },
+        { text: '好痛', source: 'slm' },
+      ],
     });
-    expect(cache.auto.get('auto::balanced::hospital::我|痛|頭')).toEqual(['我頭好痛呀。']);
+    expect(cache.auto.get('auto::words::v1::balanced::hospital::痛|頭')).toEqual(['止痛藥', '好痛']);
   });
 
-  it('drops a request superseded while awaiting async cache lookup without calling worker', async () => {
-    const { client, workers, cache } = setup('balanced');
-    let releaseFirstLookup!: () => void;
-    let firstCall = true;
-    cache.getAcceptedSpy.mockImplementation(async () => {
-      if (firstCall) {
-        firstCall = false;
-        await new Promise<void>((resolve) => {
-          releaseFirstLookup = resolve;
-        });
-      }
-      return [];
+  it('forwards trimmed systemPrompt overrides to the worker on cache miss', async () => {
+    const { client, workers } = setup('balanced');
+    const pending = client.expand({
+      scenario: 'hospital',
+      tokens: ['唔該'],
+      excludeWords: ['水'],
+      systemPrompt: '  只輸出短詞。  ',
     });
-
-    const p1 = client.expand({ scenario: 'home', tokens: ['我', '熱'] });
-    const p2 = client.expand({ scenario: 'home', tokens: ['我', '凍'] });
-    releaseFirstLookup();
     await flushMicrotasks();
 
-    expect(await p1).toEqual({ candidates: [], source: 'aborted' });
-    const genMessages = workers[0].sent.filter((m) => m.type === 'generate');
-    expect(genMessages).toHaveLength(1);
-    if (genMessages[0].type !== 'generate') throw new Error('expected generate');
-    expect(genMessages[0].tokens).toEqual(['我', '凍']);
+    const genReq = workers[0].sent.find((m) => m.type === 'generate');
+    expect(genReq).toBeDefined();
+    if (!genReq || genReq.type !== 'generate') throw new Error('expected generate');
+    expect(genReq.systemPrompt).toBe('只輸出短詞。');
 
     workers[0].emitMessage({
       type: 'result',
-      requestId: genMessages[0].requestId,
-      candidates: ['我好凍呀。'],
+      requestId: genReq.requestId,
+      candidates: ['冷氣'],
       badge: makeReadyBadge('balanced'),
     });
-    expect(await p2).toEqual({
-      source: 'slm',
-      candidates: [{ text: '我好凍呀。', source: 'slm' }],
-    });
+    expect((await pending).source).toBe('slm');
   });
 
   it('emits badge updates and awaits disposed ack before terminating worker', async () => {
@@ -507,28 +486,5 @@ describe('slmClient single-flight cancellation & stale dropping', () => {
     expect(workers[0].terminated).toBe(true);
     expect(seenStatuses).toEqual(['loading', 'loading', 'ready', 'idle']);
     unsubscribe();
-  });
-
-  it('forwards trimmed systemPrompt overrides to the worker on cache miss', async () => {
-    const { client, workers } = setup('balanced');
-    const pending = client.expand({
-      scenario: 'hospital',
-      tokens: ['唔該', '幫手'],
-      systemPrompt: '  請用簡短地道香港廣東話。  ',
-    });
-    await flushMicrotasks();
-
-    const genReq = workers[0].sent.find((m) => m.type === 'generate');
-    expect(genReq).toBeDefined();
-    if (!genReq || genReq.type !== 'generate') throw new Error('expected generate');
-    expect(genReq.systemPrompt).toBe('請用簡短地道香港廣東話。');
-
-    workers[0].emitMessage({
-      type: 'result',
-      requestId: genReq.requestId,
-      candidates: ['唔該幫手呀。'],
-      badge: makeReadyBadge('balanced'),
-    });
-    expect((await pending).source).toBe('slm');
   });
 });

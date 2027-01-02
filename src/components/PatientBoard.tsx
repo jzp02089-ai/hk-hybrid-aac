@@ -17,7 +17,7 @@ import { TokenStrip } from './TokenStrip';
 import { WordGrid } from './WordGrid';
 
 const AUTO_EXPAND_DEBOUNCE_MS = 600;
-const MAX_CANDIDATES = 3;
+const MAX_CANDIDATES = 6;
 
 export interface PatientBoardProps {
   transitions: TransitionRecord[];
@@ -89,6 +89,25 @@ export function PatientBoard({
     () => rankNextWords(transitions, prevWord, scenario),
     [transitions, prevWord, scenario],
   );
+  const visibleTier1Words = useMemo(() => ranked.map((item) => item.word), [ranked]);
+  const visibleTier1WordsRef = useRef<string[]>(visibleTier1Words);
+
+  useEffect(() => {
+    visibleTier1WordsRef.current = visibleTier1Words;
+  }, [visibleTier1Words]);
+
+  const displayedCandidates = useMemo(() => {
+    const blocked = new Set([...tokens, ...visibleTier1Words]);
+    const seen = new Set<string>();
+    const out: CandidateDisplayItem[] = [];
+    for (const item of candidates) {
+      if (blocked.has(item.text) || seen.has(item.text)) continue;
+      seen.add(item.text);
+      out.push(item);
+      if (out.length >= MAX_CANDIDATES) break;
+    }
+    return out;
+  }, [candidates, tokens, visibleTier1Words]);
 
   const autoLoadedRef = useRef(false);
 
@@ -121,6 +140,7 @@ export function PatientBoard({
           preset: settings.slmPreset,
           scenario,
           tokens: targetTokens,
+          excludeWords: visibleTier1WordsRef.current,
           personalEntities: settings.personalEntities.map((e) => e.label),
           ...(customPrompt ? { systemPrompt: customPrompt } : {}),
         });
@@ -128,7 +148,7 @@ export function PatientBoard({
         if (result.candidates.length === 0) {
           setCandidates([]);
           setBarState('empty');
-          setBarMessage('暫未有合適建議，請用「直接讀出原詞」');
+          setBarMessage('暫未有額外補充詞彙，可用「讀出已揀詞彙」');
           return;
         }
         setCandidates(result.candidates);
@@ -137,7 +157,7 @@ export function PatientBoard({
         if (seq !== requestSeq.current) return;
         setCandidates([]);
         setBarState('error');
-        setBarMessage('生成失敗，請用「直接讀出原詞」');
+        setBarMessage('生成失敗，請用「讀出已揀詞彙」');
       }
     },
     [
@@ -150,8 +170,8 @@ export function PatientBoard({
     ],
   );
 
-  // Cache-first lookup + 600 ms debounced auto-expand on token/scenario/preset change.
-  // Intentionally excludes `badge.status` so `ready -> generating` never aborts itself.
+  // Cache-first lookup + 600 ms debounced auto-suggest on token/scenario/preset change.
+  // Intentionally excludes `badge.status` and `visibleTier1Words` so updates never abort in-flight runs.
   useEffect(() => {
     clearDebounce();
     slmClient.abort();
@@ -163,7 +183,7 @@ export function PatientBoard({
     if (tokens.length === 0) return;
 
     void slmClient
-      .lookupCache(scenario, tokens, settings.slmPreset)
+      .lookupCache(scenario, tokens, settings.slmPreset, visibleTier1WordsRef.current)
       .then((items) => {
         if (seq !== requestSeq.current) return;
         if (items.length > 0) {
@@ -171,7 +191,7 @@ export function PatientBoard({
           setBarState('ready');
           return;
         }
-        if (tokens.length >= 2 && settings.tier2Enabled && isModelLoadedRef.current) {
+        if (tokens.length >= 1 && settings.tier2Enabled && isModelLoadedRef.current) {
           debounceTimerRef.current = globalThis.setTimeout(() => {
             debounceTimerRef.current = null;
             void runExpand(tokens);
@@ -186,13 +206,13 @@ export function PatientBoard({
     };
   }, [tokens, scenario, settings.slmPreset, settings.tier2Enabled, slmClient, clearDebounce, runExpand]);
 
-  // If the model finishes loading while >= 2 tokens are already selected with no candidates, trigger debounce once.
+  // If the model finishes loading while >= 1 token is already selected with no candidates, trigger debounce once.
   useEffect(() => {
     const becameLoaded = !prevModelLoadedRef.current && isModelLoaded;
     prevModelLoadedRef.current = isModelLoaded;
     if (!becameLoaded) return;
     if (
-      tokensRef.current.length >= 2 &&
+      tokensRef.current.length >= 1 &&
       tier2EnabledRef.current &&
       candidatesRef.current.length === 0 &&
       barStateRef.current === 'idle'
@@ -206,12 +226,12 @@ export function PatientBoard({
     }
   }, [isModelLoaded, clearDebounce, runExpand]);
 
-  const handleTapWord = useCallback(
-    (word: string) => {
+  const reinforceTransition = useCallback(
+    (fromWord: string, word: string) => {
       const { nextTransitions, updatedRecord } = applyTransitionTapInMemory(
         transitions,
         scenario,
-        prevWord,
+        fromWord,
         word,
       );
       setTokens((current) => [...current, word]);
@@ -224,7 +244,14 @@ export function PatientBoard({
         updatedRecord.lastUsed,
       ).catch((error: unknown) => console.error('儲存失敗', error));
     },
-    [transitions, scenario, prevWord, onTransitionsChange],
+    [transitions, scenario, onTransitionsChange],
+  );
+
+  const handleTapWord = useCallback(
+    (word: string) => {
+      reinforceTransition(prevWord, word);
+    },
+    [reinforceTransition, prevWord],
   );
 
   const speak = useCallback(
@@ -235,24 +262,16 @@ export function PatientBoard({
   );
 
   const handleExpand = useCallback(() => {
-    if (tokens.length === 0) return;
+    if (tokens.length === 0 || !isModelLoadedRef.current) return;
     void runExpand(tokens);
   }, [tokens, runExpand]);
 
+  // Tapping an AI word chip appends it and teaches Tier 1 permanently via IndexedDB without speaking.
   const handlePickCandidate = useCallback(
     (item: CandidateDisplayItem) => {
-      setCandidates((current) => {
-        const promoted: CandidateDisplayItem = { text: item.text, source: 'accepted' };
-        return [promoted, ...current.filter((c) => c.text !== item.text)].slice(0, MAX_CANDIDATES);
-      });
-      void slmClient
-        .acceptCandidate(scenario, tokens, item.text, {
-          rate: settings.ttsRate,
-          voiceURI: settings.ttsVoiceURI,
-        })
-        .catch(() => undefined);
+      reinforceTransition(prevWord, item.text);
     },
-    [slmClient, scenario, tokens, settings.ttsRate, settings.ttsVoiceURI],
+    [reinforceTransition, prevWord],
   );
 
   return (
@@ -301,6 +320,7 @@ export function PatientBoard({
         tokens={tokens}
         isExpanding={barState === 'loading'}
         tier2Enabled={settings.tier2Enabled}
+        tier2Ready={isModelLoaded}
         onRemoveToken={(index) => setTokens((cur) => cur.filter((_, i) => i !== index))}
         onSpeakLiteral={() => speak(tokens.join(''))}
         onExpand={() => void handleExpand()}
@@ -309,7 +329,7 @@ export function PatientBoard({
 
       <CandidateBar
         state={barState}
-        candidates={candidates}
+        candidates={displayedCandidates}
         message={barMessage}
         onPick={handlePickCandidate}
       />
